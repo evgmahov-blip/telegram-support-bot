@@ -68,7 +68,8 @@ async function checkRights(
  * the update regardless of the shape of the returned compatibility record.
  */
 async function checkPermissions(ctx: Context, next: () => any, config: Config) {
-  const changingTeam = /^sn:(apply|undoapply|join):/.test(ctx.callbackQuery?.data || '');
+  const changingTeam = /^\/service_(team|org|contact)(?:@\w+)?(?:\s|$)/.test(ctx.message?.text || '')
+    || /^cfg:(undo|restore):/.test(ctx.callbackQuery?.data || '') || /^sn:(apply|undoapply|join):/.test(ctx.callbackQuery?.data || '');
   return withStaffAccess(changingTeam ? 'write' : 'read', () => checkPermissionsLocked(ctx, next, config));
 }
 async function checkPermissionsLocked(ctx: Context, next: () => any, config: Config) {

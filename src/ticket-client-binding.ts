@@ -38,7 +38,7 @@ export async function showClients(ctx: Context, actor: string, page: number,
 
 function canBind(actor: string, t: db.ISupportee) {
   return visibility.canViewTicket(actor, t) && team.canPerformAction(actor, 'reply')
-    && (team.canManageTicket(actor, t.assigned_to) || (!t.assigned_to && t.created_by === actor && isManualTicket(t)));
+    && (team.canManageTicket(actor, t.assigned_to, t.routing?.team_id) || (!t.assigned_to && t.created_by === actor && isManualTicket(t)));
 }
 export async function handleCallback(ctx: Context, p: string[]): Promise<boolean> {
   const actor = String(ctx.from.id), id = Number(p[2]);

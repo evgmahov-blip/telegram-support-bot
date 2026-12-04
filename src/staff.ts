@@ -254,7 +254,7 @@ async function chat(ctx: Context) {
     }
     if (ticket.pending_reply_kind === 'note') {
       const current = await db.getTicketById(ticketId, null);
-      if (!current || current.status === 'closed' || !team.canManageTicket(senderId, current.assigned_to)) {
+      if (!current || current.status === 'closed' || !team.canManageTicket(senderId, current.assigned_to, current.routing?.team_id)) {
         await middleware.reply(ctx, 'Владелец или состояние заявки изменились; заметка не сохранена.');
         return;
       }
@@ -275,7 +275,7 @@ async function chat(ctx: Context) {
   }
 
   if (staffMessage.startsWith('!note ') || staffMessage.startsWith('!internal ')) {
-    if (!team.canManageTicket(senderId, ticket.assigned_to)) {
+    if (!team.canManageTicket(senderId, ticket.assigned_to, ticket.routing?.team_id)) {
       await middleware.reply(ctx, 'Только текущий владелец активной заявки может добавить заметку.');
       return;
     }
@@ -285,7 +285,7 @@ async function chat(ctx: Context) {
     return;
   }
 
-  if (!team.canManageTicket(senderId, ticket.assigned_to)) {
+  if (!team.canManageTicket(senderId, ticket.assigned_to, ticket.routing?.team_id)) {
     await middleware.reply(ctx, ticket.assigned_to
       ? 'Эта заявка назначена другому сотруднику.'
       : 'Сначала возьмите заявку командой /take.');
@@ -339,7 +339,7 @@ async function chat(ctx: Context) {
     try {
       const socketId = ticket.userid.split('WEB')[1];
       const live = await visibility.freshTicket(ticket);
-      if (!live || !team.canManageTicket(senderId, live.assigned_to)) return;
+      if (!live || !team.canManageTicket(senderId, live.assigned_to, live.routing?.team_id)) return;
       deliveryAttempted = true;
       cache.io.to(socketId).emit('chat_staff', ticketMsg(name, ctx.message));
       if (reserved) await markDeliveredWithRetry(deliveryKey);
@@ -372,7 +372,7 @@ async function chat(ctx: Context) {
     }
     if (!reserved) await db.persistTicketMessage(ticketId, 'staff', senderId, staffMessage);
     const live = await visibility.freshTicket(ticket);
-    if (!live || !team.canManageTicket(senderId, live.assigned_to)) return;
+    if (!live || !team.canManageTicket(senderId, live.assigned_to, live.routing?.team_id)) return;
     deliveryAttempted = true;
     await middleware.sendMessage(ticket.userid, ticket.messenger, replyContent);
     if (reserved) await markDeliveredWithRetry(deliveryKey);

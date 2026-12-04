@@ -287,6 +287,7 @@ export class Config {
   translate_enabled: boolean = false;
   translate_target_language: string = 'en';
   // Team collaboration
+  service_teams?: import('./service-teams').ServiceTeam[];
   staff_roles: StaffMemberConfig[] = [];
   enable_csat: boolean = false;
   daily_summary_time: string = '09:00';

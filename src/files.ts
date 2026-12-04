@@ -1,7 +1,7 @@
 import * as db from './db';
 import cache from './cache';
 import { reply, sendMessage } from './middleware';
-import { Addon, Context } from './interfaces';
+import { Addon, Context, Messenger } from './interfaces';
 import { ISupportee } from './db';
 import * as ticketState from './ticket-state';
 import * as team from './team';
@@ -72,7 +72,7 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
       await reply(ctx, config.language.ticketClosedError);
       return;
     }
-    if (!team.canManageTicket(actorId, ticket.assigned_to)) {
+    if (!team.canManageTicket(actorId, ticket.assigned_to, ticket.routing?.team_id)) {
       await reply(ctx, ticket.assigned_to
         ? 'Эта заявка назначена другому сотруднику.'
         : 'Сначала возьмите заявку командой /take.');
@@ -96,6 +96,10 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
     }
   }
 
+  if (ticket.routing?.team_id && (ticket.messenger !== Messenger.TELEGRAM || ctx.messenger !== Messenger.TELEGRAM
+    || config.staffchat_type !== Messenger.TELEGRAM)) {
+    await reply(ctx, 'Вложения по командным заявкам доступны через Telegram.'); return;
+  }
   if (!staffInput && ticket.routing?.state === 'offered') {
     await routing.deliverOffer(ticket);
     const offered = await db.getTicketById(ticket.ticketId, null);
@@ -159,7 +163,7 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
 
   try {
     const live = await visibility.freshTicket(ticket);
-    if (!live || (staffInput && !team.canManageTicket(String(ctx.from.id), live.assigned_to))) {
+    if (!live || (staffInput && !team.canManageTicket(String(ctx.from.id), live.assigned_to, live.routing?.team_id))) {
       await reply(ctx, 'Заявка изменилась. Файл не отправлен, повторите отправку.');
       return;
     }
@@ -171,24 +175,22 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
       ticket = claimed;
       if (!await visibility.freshTicket(ticket)) return;
     }
-    if (personalRoute && !personalOwner) throw new Error(`Owner of personal ticket #T${ticket.ticketId} is not registered staff`);
-    switch (type) {
-      case 'document':
-        messageId = await bot.sendDocument(receiverId, fileId, commonOptions) as string | null;
-        break;
-      case 'photo':
-        messageId = await bot.sendPhoto(receiverId, fileId, commonOptions) as string | null;
-        break;
-      case 'video':
-        messageId = await bot.sendVideo(receiverId, fileId, commonOptions) as string | null;
-        break;
-      case 'sticker': {
-        const stickerMessageId = await bot.sendSticker!(receiverId, fileId, { disable_notification: quiet });
-        messageId = typeof stickerMessageId === 'string' ? stickerMessageId : null;
-        break;
+    const deliver = async (target: string | number): Promise<string | null> => {
+      switch (type) {
+        case 'document': return await bot.sendDocument(target, fileId, commonOptions) as string | null;
+        case 'photo': return await bot.sendPhoto(target, fileId, commonOptions) as string | null;
+        case 'video': return await bot.sendVideo(target, fileId, commonOptions) as string | null;
+        case 'sticker': return await bot.sendSticker!(target, fileId, { disable_notification: quiet }) as string | null;
+        default: return null;
       }
-      default:
-        return;
+    };
+    if (personalRoute && live.routing?.team_id && live.routing.state === 'common') {
+      messageId = await visibility.deliverToTeamQueue(live, deliver);
+    } else {
+      if (personalRoute && (!personalOwner || (live.routing?.team_id && !visibility.canViewTicket(personalOwner, live)))) {
+        throw new Error('No authorized recipient for personal media');
+      }
+      messageId = await deliver(receiverId);
     }
   } catch (err) {
     if (privateStaff && mediaClaim) {
@@ -221,7 +223,7 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
     );
   }
 
-  if (messageId && type === 'sticker' && captionText.trim()) {
+  if (messageId && type === 'sticker' && captionText.trim() && !(personalRoute && ticket.routing?.team_id && !personalOwner)) {
     const headerMessenger = staffInput ? ticket.messenger : config.staffchat_type;
     sendMessage(receiverId, headerMessenger, captionText, { disable_notification: true }).catch(log.error);
   }

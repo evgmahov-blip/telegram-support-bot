@@ -1,3 +1,4 @@
+import { memberTeams } from './service-teams';
 import cache from './cache';
 import { presentAfterWrite } from './write-presentation';
 import * as team from './team';
@@ -33,7 +34,8 @@ export async function handleRoutingCallback(ctx: Context): Promise<boolean> {
     if (t.routing?.offered_to !== actor && t.assigned_to !== actor && !team.canPerformAction(actor,'assign')) {
       await ctx.answerCbQuery('Нет прав на передачу.',true); return true;
     }
-    const rows = [...cache.staffMembers.values()].filter(m => m.telegram_id !== actor && routing.activeEngineer(m.telegram_id))
+    const teamId = t.routing?.team_id;
+    const rows = [...cache.staffMembers.values()].filter(m => m.telegram_id !== actor && routing.activeEngineer(m.telegram_id) && (!teamId || memberTeams(m.telegram_id).includes(teamId)))
       .slice(0,40).map(m => [{ text: m.name, callback_data: 'rt:to:' + id + ':' + version + ':' + m.telegram_id }]);
     rows.push([{ text: 'Отмена', callback_data: 'tm:mine:0' }]);
     await ctx.answerCbQuery(); await answer(ctx,'Кому предложить заявку № ' + id + '? Срок текущего предложения не продлевается.',rows); return true;
@@ -45,10 +47,10 @@ export async function handleRoutingCallback(ctx: Context): Promise<boolean> {
   await presentAfterWrite(ctx, async () => {
     await routing.flushRoutingAudit(changed);
     if (changed.routing?.state === 'offered') await routing.deliverOffer(changed);
-    if (action === 'common') await publishCommonReturn(id); else await refreshStaffCard(id);
+    if (action === 'common' && !changed.routing?.team_id) await publishCommonReturn(id); else await refreshStaffCard(id);
     await refreshPrivateRoutingPanel(ctx, id);
   }, 'Изменение заявки сохранено. Обновите карточку для актуального состояния.');
-  await ctx.answerCbQuery(changed.routing?.state === 'accepted' ? 'Заявка взята в работу.' : changed.routing?.state === 'common' ? 'Заявка в общей очереди.' : 'Предложение передано.');
+  await ctx.answerCbQuery(changed.routing?.state === 'accepted' ? 'Заявка взята в работу.' : changed.routing?.state === 'common' ? (changed.routing.team_id ? 'Заявка в очереди команды.' : 'Заявка в общей очереди.') : 'Предложение передано.');
   return true;
 }
 export async function handleAdminCallback(ctx: Context): Promise<boolean> {
@@ -79,6 +81,7 @@ export async function handleAdminCallback(ctx: Context): Promise<boolean> {
     if (p[1] === 'restore' || p[1] === 'undo') {
       if (p[3] !== s.etag) throw new Error('settings_stale');
       const h=s.history.find(x=>x.id===p[2]);
+      if (h?.field === 'service_teams') throw new Error('Используйте /service_team для изменения состава с проверкой активных заявок');
       if (!h || (h.before===null && h.field!=='reminder_before_minutes')) throw new Error('settings_previous_value_unavailable');
       if (p[1] === 'undo') {
         await saveRoutingSetting(actor,s.etag,h.field,h.before);await ctx.answerCbQuery('Прежнее значение восстановлено для новых предложений.');return true;
@@ -123,6 +126,9 @@ export async function handleAdminCallback(ctx: Context): Promise<boolean> {
         : 'Напоминание: ' + (s.reminder_before_minutes === null ? 'выключено' : 'за ' + s.reminder_before_minutes + ' рабочих минут') + '.\nДругой интервал: /routing_reminder МИНУТЫ',
       [...presets.map(n => [{text:n === 'off'?'Выключить':String(n)+' мин',callback_data:'cfg:preview:' + field + ':' + n + ':' + s.etag}]),back]); return true;
     }
+    if (p[1] === 'teams') {
+      await ctx.answerCbQuery(); await screen(ctx, 'Команды поддержки: /service_team\nПроверка контакта организации: /service_contact', [back]); return true;
+    }
     if (p[1] === 'bindings') {
       const profiles = await db.ClientProfile.find({ organization_verification: { $ne:'confirmed' }, organization: { $ne:null } })
         .sort({ organization_updated_at:1 }).limit(20).lean();
@@ -136,7 +142,7 @@ export async function handleAdminCallback(ctx: Context): Promise<boolean> {
       + '\nМеняются только новые предложения. Причина и выполненные работы при закрытии обязательны.',
     [[{text:'Время принятия',callback_data:'cfg:timeout'},{text:'Напоминание',callback_data:'cfg:reminder'}],
       [{text:'Рабочее расписание',callback_data:'cfg:schedule'}],
-      [{text:'👥 Инженеры',callback_data:'sn:list:0'}],
+      [{text:'👥 Инженеры',callback_data:'sn:list:0'}], [{text:'Команды поддержки',callback_data:'cfg:teams'}],
       [{text:'Организации → ответственные / привязки',callback_data:'cfg:bindings'}],
       ...(s.history.length && (s.history.at(-1)!.before!==null || s.history.at(-1)!.field==='reminder_before_minutes')
         ? [[{text:'Вернуть предыдущее значение',callback_data:'cfg:restore:'+s.history.at(-1)!.id+':'+s.etag}]] : []),back]); return true;

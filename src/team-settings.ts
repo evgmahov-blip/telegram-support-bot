@@ -3,6 +3,7 @@ import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import * as YAML from 'yaml';
 import cache from './cache';
+import { validateServiceTeams } from './service-teams';
 import { withStaffAccess } from './staff-access-gate';
 import * as team from './team';
 import * as db from './db';
@@ -15,7 +16,7 @@ export async function readTeamSettings(actor: string, file = './config/config.ya
   requireAdmin(actor);
   const raw = await fs.readFile(file, 'utf8'), value = YAML.parse(raw);
   if (!value || !Array.isArray(value.staff_roles)) throw new Error('team_config_invalid');
-  return { etag: hash(raw), members: value.staff_roles as StaffMemberConfig[], history: (value.team_settings_history || []) as Change[] };
+  return { etag: hash(raw), members: value.staff_roles as StaffMemberConfig[], serviceTeams: validateServiceTeams(value.service_teams ?? []), history: (value.team_settings_history || []) as Change[] };
 }
 
 /** Same YAML source and writer lock as routing settings. No second employee registry. */
@@ -49,6 +50,12 @@ async function saveTeamMemberLocked(actor: string, etag: string, next: StaffMemb
     // No silent orphaning; use the existing transfer/common-queue workflow first.
     if (before && !next.active && await db.hasActiveStaffAssignments(next.telegram_id)) throw new Error('team_has_assignments');
     const members = before ? current.members.map(m => m.telegram_id === next.telegram_id ? next : m) : [...current.members, next];
+    if (before && before.active !== false && !next.active) {
+      const remaining = new Set(members.filter(m => m.active !== false).map(m => m.telegram_id));
+      if (current.serviceTeams.some(t => t.members.includes(next.telegram_id) && !t.members.some(id => remaining.has(id)))) {
+        throw new Error('team_last_engineer');
+      }
+    }
     const raw = await fs.readFile(file, 'utf8');
     if (hash(raw) !== etag) throw new Error('team_stale');
     const doc = YAML.parseDocument(raw);

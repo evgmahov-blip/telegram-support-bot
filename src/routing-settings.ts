@@ -1,3 +1,4 @@
+import { validateServiceTeams, ServiceTeam } from './service-teams';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -9,9 +10,10 @@ import * as log from './logger';
 import { validateSchedule, validateRoutingPolicy } from './routing-policy';
 import type { BusinessHoursConfig } from './interfaces';
 
-export type SettingField = 'acceptance_minutes' | 'reminder_before_minutes' | 'schedule' | 'timezone';
+export type SettingField = 'acceptance_minutes' | 'reminder_before_minutes' | 'schedule' | 'timezone' | 'service_teams';
 interface SettingChange { id: string; actor: string; at: string; field: SettingField; before: unknown; after: unknown; }
 export interface SettingsSnapshot {
+  service_teams: ServiceTeam[];
   etag: string; acceptance_minutes: number; reminder_before_minutes: number | null;
   schedule: BusinessHoursConfig | null; history: SettingChange[];
 }
@@ -21,11 +23,12 @@ const requireAdmin = (actor: string) => { if (!team.canPerformAction(actor, 'man
 export async function readRoutingSettings(actor: string, file = './config/config.yaml'): Promise<SettingsSnapshot> {
   requireAdmin(actor);
   const raw = await fs.readFile(file, 'utf8'), value = YAML.parse(raw) ?? {};
-  return { etag: hash(raw), acceptance_minutes: value.routing?.acceptance_minutes ?? 10,
+  return { service_teams: validateServiceTeams(value.service_teams ?? []), etag: hash(raw), acceptance_minutes: value.routing?.acceptance_minutes ?? 10,
     reminder_before_minutes: value.routing?.reminder_before_minutes ?? null,
     schedule: value.web_chat?.business_hours ?? null, history: Array.isArray(value.routing_settings_history) ? value.routing_settings_history : [] };
 }
 function checkedValue(field: SettingField, input: unknown, current: SettingsSnapshot): unknown {
+  if (field === 'service_teams') return validateServiceTeams(input);
   if (field === 'schedule') return validateSchedule(input as BusinessHoursConfig);
   if (field === 'timezone') {
     if (typeof input !== 'string' || input.length > 48) throw new Error('invalid_timezone');
@@ -41,7 +44,7 @@ function checkedValue(field: SettingField, input: unknown, current: SettingsSnap
 export async function saveRoutingSetting(actor: string, etag: string, field: SettingField, input: unknown,
   file = './config/config.yaml'): Promise<SettingsSnapshot> {
   requireAdmin(actor);
-  if (!['acceptance_minutes','reminder_before_minutes','schedule','timezone'].includes(field)) throw new Error('settings_field_denied');
+  if (!['acceptance_minutes','reminder_before_minutes','schedule','timezone','service_teams'].includes(field)) throw new Error('settings_field_denied');
   if (!/^[0-9a-f]{24}$/.test(etag)) throw new Error('settings_stale');
   const operationId = hash(JSON.stringify([actor, etag, field, input]));
   const beforeLock = await readRoutingSettings(actor, file);
@@ -58,7 +61,7 @@ export async function saveRoutingSetting(actor: string, etag: string, field: Set
     if (hash(raw) !== etag) throw new Error('settings_stale');
     const doc = YAML.parseDocument(raw);
     if (doc.errors.length) throw new Error('settings_yaml_invalid');
-    const settingPath = field === 'schedule' ? ['web_chat','business_hours'] : field === 'timezone'
+    const settingPath = field === 'service_teams' ? [field] : field === 'schedule' ? ['web_chat','business_hours'] : field === 'timezone'
       ? ['web_chat','business_hours','timezone'] : ['routing',field];
     const oldValue = doc.getIn(settingPath, true);
     const storedBefore = oldValue && typeof (oldValue as any).toJSON === 'function' ? (oldValue as any).toJSON() : oldValue ?? null;
@@ -75,8 +78,14 @@ export async function saveRoutingSetting(actor: string, etag: string, field: Set
     requireAdmin(actor); // Revalidate at the actual write boundary.
     if (hash(await fs.readFile(file, 'utf8')) !== etag) throw new Error('settings_stale');
     await fs.rename(temp, file); temp = null;
-    const dir = await fs.open(path.dirname(file), 'r');
-    try { await dir.sync(); } finally { await dir.close(); }
+    if (field === 'service_teams') cache.config.service_teams = next as ServiceTeam[];
+    try {
+      const dir = await fs.open(path.dirname(file), 'r');
+      try { await dir.sync(); } finally { await dir.close(); }
+    } catch (error) {
+      if (field === 'service_teams') throw new Error('team_settings_durability_unknown', { cause: error });
+      throw error;
+    }
     const result = await readRoutingSettings(actor, file);
     // Runtime projection updates only after durable persistence; existing offers keep their own snapshot.
     cache.config.routing = { acceptance_minutes: result.acceptance_minutes, reminder_before_minutes: result.reminder_before_minutes };
@@ -97,7 +106,7 @@ export async function flushRoutingSettingsAudit(file='./config/config.yaml'): Pr
   catch(err) { if((err as NodeJS.ErrnoException).code==='ENOENT')return;throw err; }
   for(const h of Array.isArray(value?.routing_settings_history)?value.routing_settings_history:[]) {
     if(!h || !/^[0-9a-f]{24}$/.test(h.id) || typeof h.actor!=='string'
-      || !['acceptance_minutes','reminder_before_minutes','schedule','timezone'].includes(h.field)) throw new Error('settings_audit_invalid');
+      || !['acceptance_minutes','reminder_before_minutes','schedule','timezone','service_teams'].includes(h.field)) throw new Error('settings_audit_invalid');
     await db.recordRoutingSettingsEvent('routing-settings:'+h.id,h.actor,{field:h.field,old:h.before,new:h.after,occurred_at:h.at});
   }
 }

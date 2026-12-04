@@ -1,3 +1,4 @@
+import { serviceTeamCommand } from './service-team-admin';
 import * as commands from './commands';
 import * as mostCommands from './most-commands';
 import * as middleware from './middleware';
@@ -69,6 +70,9 @@ export function registerCommonHandlers(addon: Addon, keys?: string[][]) {
   // Analytics commands
   addon.command('stats', (ctx: Context) => commands.statsCommand(ctx));
 
+  addon.command('service_team', (ctx: Context) => serviceTeamCommand(ctx));
+  addon.command('service_org', (ctx: Context) => serviceTeamCommand(ctx, 'org'));
+  addon.command('service_contact', (ctx: Context) => serviceTeamCommand(ctx, 'contact'));
   addon.command('routing_schedule', (ctx: Context) => routingAdmin.handleScheduleCommand(ctx));
   addon.command('routing_timezone', (ctx: Context) => routingAdmin.handleScheduleCommand(ctx, true));
   addon.command('routing_timeout', (ctx: Context) => routingAdmin.handleSettingsCommand(ctx, 'acceptance_minutes'));

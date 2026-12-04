@@ -1,3 +1,4 @@
+import { memberTeams } from './service-teams';
 import mongoose from 'mongoose';
 import { randomUUID } from 'crypto';
 import cache from './cache';
@@ -317,6 +318,8 @@ export interface IClientProfile extends mongoose.Document {
   org_input_version: number;
   org_input_expires_at: Date | null;
   organization_verification?: 'pending' | 'confirmed' | 'rejected';
+  service_org_ref?: import('./routing-contract').RoutingOrgRef | null;
+  service_org_audit?: Record<string, unknown>[];
   confirmed_org_ref?: import('./routing-contract').RoutingOrgRef | null;
   org_binding_version?: number;
   org_binding_audit?: Array<Record<string, unknown>>;
@@ -332,6 +335,8 @@ const ClientProfileSchema = new mongoose.Schema<IClientProfile>({
   org_input_version: { type: Number, default: 0 },
   org_input_expires_at: { type: Date, default: null },
   organization_verification: { type: String, enum: ['pending','confirmed','rejected'], default: 'pending' },
+  service_org_ref: { type: mongoose.Schema.Types.Mixed, default: null },
+  service_org_audit: { type: [mongoose.Schema.Types.Mixed], default: [] },
   confirmed_org_ref: { type: mongoose.Schema.Types.Mixed, default: null },
   org_binding_version: { type: Number, default: 0 },
   org_binding_audit: { type: [mongoose.Schema.Types.Mixed], default: [] },
@@ -747,10 +752,10 @@ export async function listUserTickets(userId: string, page: number, pageSize = 6
     .skip(Math.max(0, page) * pageOffsetSize).limit(pageSize).lean<ISupportee[]>();
 }
 
-export type StaffListView = 'new' | 'mine' | 'offered' | 'common' | 'active' | 'closed';
+export type StaffListView = 'new' | 'mine' | 'offered' | 'common' | 'team' | 'active' | 'closed';
 /** common: shared-surface safe; visible: own + common; all: supervisor/admin authority. */
 export type StaffListScope = 'common' | 'visible' | 'all';
-const COMMON_TICKET_FILTER = { $and: [{ 'routing.state': { $ne: 'offered' } }, { $or: [{ assigned_to: null }, { common_visible: true }] }] };
+const COMMON_TICKET_FILTER = { $and: [{ 'routing.team_id': null }, { 'routing.state': { $ne: 'offered' } }, { $or: [{ assigned_to: null }, { common_visible: true }] }] };
 
 export async function listStaffTickets(
   view: StaffListView, actorId: string, page: number, pageSize = 6, pageOffsetSize = pageSize,
@@ -764,7 +769,10 @@ export async function listStaffTickets(
 /** Shared by counters and pagination; never count a broader scope than the list. */
 export function staffTicketFilter(view: StaffListView, actorId: string, scope: StaffListScope): Record<string, unknown> {
   const active = { status: { $in: ['open', 'waiting_user'] } };
-  const base: Record<string, unknown> = view === 'new'
+  const teams = memberTeams(actorId);
+  const ownTeam = { 'routing.team_id': { $in: teams } };
+  const teamQueue = { ...ownTeam, 'routing.state': 'common', assigned_to: null };
+  const base: Record<string, unknown> = view === 'team' ? { ...active, ...teamQueue } : view === 'new'
     ? { ...active, ...COMMON_TICKET_FILTER }
     : view === 'mine'
       ? { ...active, assigned_to: actorId, 'routing.state': { $ne: 'offered' } }
@@ -777,7 +785,10 @@ export function staffTicketFilter(view: StaffListView, actorId: string, scope: S
   // Visibility is part of the query, so counts and pages never include hidden tickets.
   const visibility = scope === 'all' ? null
     : scope === 'common' ? COMMON_TICKET_FILTER
-      : { $or: [{ assigned_to: actorId }, { 'routing.state': 'offered', 'routing.offered_to': actorId }, COMMON_TICKET_FILTER] };
+      : { $or: [COMMON_TICKET_FILTER, teamQueue, { $and: [
+        { $or: [{ 'routing.team_id': null }, ownTeam] },
+        { $or: [{ assigned_to: actorId }, { 'routing.state': 'offered', 'routing.offered_to': actorId }] },
+      ] }] };
   const query: Record<string, unknown> = visibility ? { $and: [base, visibility] } : base;
   return query;
 }
@@ -1032,7 +1043,7 @@ export async function saveOrganization(userid: string, messenger: string, versio
         new_organization: { $literal: organization }, new_org_ref: null,
       }]] },
       organization: { $literal: organization }, organization_updated_at: new Date(), org_input: null, org_input_expires_at: null,
-      organization_verification: 'pending', confirmed_org_ref: null, org_binding_audit_pending: true,
+      organization_verification: 'pending', confirmed_org_ref: null, service_org_ref: null, org_binding_audit_pending: true,
       org_input_version: { $add: [{ $ifNull: ['$org_input_version', 0] }, 1] },
       org_binding_version: { $add: [{ $ifNull: ['$org_binding_version', 0] }, 1] },
     } }],

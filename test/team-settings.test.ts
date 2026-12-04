@@ -125,3 +125,17 @@ it.each(['EROFS', 'EBUSY'])('does not project a role when the config mount rejec
   expect((await readTeamSettings('1', file)).etag).toBe(s.etag);
   expect(await fs.readdir(dir)).toEqual(['config.yaml']);
 });
+
+it('keeps at least one active engineer for a service queue when disabling staff', async () => {
+  const doc = YAML.parse(await fs.readFile(file,'utf8'));
+  doc.service_teams = [{ id:'ops', name:'Ops', members:['3'], organizations:[] }];
+  await fs.writeFile(file, YAML.stringify(doc));
+  const initial = await readTeamSettings('1',file);
+  await expect(saveTeamMember('1',initial.etag,{...agent,active:false},false,file)).rejects.toThrow('team_last_engineer');
+  expect((await readTeamSettings('1',file)).etag).toBe(initial.etag);
+  doc.service_teams[0].members.push('2');
+  await fs.writeFile(file, YAML.stringify(doc));
+  const withBackup = await readTeamSettings('1',file);
+  await saveTeamMember('1',withBackup.etag,{...agent,active:false},false,file);
+  expect(cache.staffMembers.get('3')?.active).toBe(false);
+});

@@ -43,6 +43,7 @@ jest.unmock('../src/team');
 import cache from '../src/cache';
 import * as routing from '../src/ticket-routing';
 import * as visibility from '../src/ticket-visibility';
+import { canManageTicket } from '../src/team';
 import { installOrganizationRoutingOwner } from '../src/routing-contract';
 import { confirmClientOrganization, rejectClientOrganization } from '../src/client-organization-binding';
 import type { RoutingOrgRef } from '../src/routing-contract';
@@ -223,4 +224,86 @@ describe('delivery claims, UNKNOWN and restart-safe maintenance',()=>{
     expect(send).toHaveBeenCalledTimes(1);expect(rows.get(1).routing.reminder).toBe('sent');
     expect(rows.get(1).routing.deadline_at).toEqual(new Date(+now+600000));
   });
+});
+
+describe('organization service teams', () => {
+  beforeEach(() => {
+    cache.config.service_teams = [
+      { id: 'one', name: 'Первая', members: ['11', '12'], organizations: [ref] },
+      { id: 'two', name: 'Вторая', members: ['21'], organizations: [] },
+    ];
+    for (const id of ['11','12','21']) cache.staffMembers.set(id, { telegram_id: id, name: id, role: 'agent' } as any);
+  });
+  afterEach(() => { delete cache.config.service_teams; });
+
+  it('routes a verified support contact without granting canonical organization access', async () => {
+    profiles.set('telegram:c', { organization: 'Орг', service_org_ref: ref });
+    const plan = await routing.planNewTicketRouting('c', 'telegram', 'Орг');
+    expect(plan.routing).toMatchObject({ state: 'common', team_id: 'one' });
+    expect(plan).not.toHaveProperty('organization_ref');
+    expect(visibility.isCommonTicket({ routing: plan.routing, assigned_to: null })).toBe(false);
+    expect(visibility.canViewTicket('21', { routing: plan.routing, assigned_to: null })).toBe(false);
+    await expect(routing.planNewTicketRouting('c','telegram','Другая')).rejects.toThrow();
+    profiles.set('telegram:c', { organization: 'Орг' });
+    expect((await routing.planNewTicketRouting('c','telegram','Орг')).routing.team_id).toBeUndefined();
+  });
+
+  it('fences concurrent takes and transfers, revokes old access and returns to the destination team', async () => {
+    rows.set(1, { ticketId: 1, messenger: 'telegram', status: 'open', assigned_to: null, routing: { ...routing.commonRouting('test'), team_id: 'one' } });
+    expect(await routing.routingCommand(1,'21',1,'take')).toBeNull();
+    const competing = await Promise.all(['11','12'].map(id => routing.routingCommand(1,id,1,'take')));
+    expect(competing.filter(Boolean)).toHaveLength(1);
+    const owned = rows.get(1);
+    const actor = owned.assigned_to;
+    expect(await routing.routingCommand(1,actor,owned.routing.version,'transfer','21')).toBeNull();
+    const snapshot = clone(owned);
+    expect(await routing.moveToTeam({ ...snapshot, messenger:'signal' }, actor, 'two')).toBeNull();
+    const moved = await routing.moveToTeam(snapshot, actor, 'two');
+    expect(moved).toMatchObject({ ticketId: 1, assigned_to: null, routing: { team_id: 'two', state:'common' } });
+    expect(await routing.moveToTeam(snapshot, actor, 'two')).toBeNull();
+    expect(visibility.canViewTicket(actor, moved!)).toBe(false);
+    expect(visibility.canViewTicket('21', moved!)).toBe(true);
+    const taken = await routing.routingCommand(1,'21',moved!.routing!.version,'take');
+    const back = await routing.routingCommand(1,'21',taken!.routing!.version,'common');
+    expect(back!.routing!.team_id).toBe('two');
+    expect(back!.common_return_notice).toBeFalsy();
+    expect(visibility.isCommonTicket(back!)).toBe(false);
+  });
+
+  it('keeps unserviceable organization work out of the global queue and restricts closed ticket ownership after removal', async () => {
+    profiles.set('telegram:c', { organization:'Орг', service_org_ref:ref });
+    profiles.set('signal:c', { organization:'Орг', service_org_ref:ref });
+    await expect(routing.planNewTicketRouting('c','signal','Орг')).rejects.toThrow('unsupported_team_transport');
+    cache.staffMembers.delete('11'); cache.staffMembers.delete('12');
+    await expect(routing.planNewTicketRouting('c','telegram','Орг')).rejects.toThrow('service_team_without_engineers');
+    expect(canManageTicket('21','21','one')).toBe(false);
+    expect(canManageTicket('21','21','two')).toBe(true);
+  });
+
+  it('sends an unclaimed ticket only to current active members, then stops on a stale routing version', async () => {
+    rows.set(1, { ticketId:1, status:'open', assigned_to:null, routing:{ ...routing.commonRouting('test'), team_id:'one' } });
+    const ticket = clone(rows.get(1));
+    const send = jest.fn(async (_id: string) => '7');
+    await visibility.deliverToTeamQueue(ticket, send);
+    expect(send.mock.calls.map(([id]) => id)).toEqual(['11','12']);
+    send.mockClear();
+    rows.get(1).routing.version++;
+    await visibility.deliverToTeamQueue(ticket, send);
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+it('offers a team ticket to a colleague until they accept; expiry stays within the team', async () => {
+  const members = ['31', '32'];
+  cache.config.service_teams = [{ id: 'ops', name: 'Поддержка', members, organizations: [] }];
+  try {
+    for (const id of members) cache.staffMembers.set(id, { telegram_id:id, name:id, role:'agent' } as any);
+    rows.set(1, { ticketId:1, status:'open', assigned_to:'31', routing:{ ...routing.commonRouting('test'), state:'accepted', team_id:'ops' } });
+    const offer = await routing.routingCommand(1,'31',1,'transfer','32',now);
+    expect(offer).toMatchObject({ assigned_to:null, routing:{ state:'offered', offered_to:'32', team_id:'ops' } });
+    expect(await routing.routingCommand(1,'31',2,'take',undefined,now)).toBeNull();
+    await routing.maintainRouting(new Date(+now+3600000));
+    expect(rows.get(1)).toMatchObject({ assigned_to:null, routing:{ state:'common', team_id:'ops' } });
+    expect(visibility.canViewTicket('a', rows.get(1))).toBe(false);
+  } finally { delete cache.config.service_teams; }
 });

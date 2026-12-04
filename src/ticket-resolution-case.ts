@@ -35,7 +35,7 @@ async function valid(ctx: Context, ticketId: number) {
   const actor = ctx.from.id.toString();
   const ticket = await db.getTicketById(ticketId, null);
   return ticket && ticket.status === 'closed' && team.canPerformAction(actor, 'reply')
-    && team.canManageTicket(actor, ticket.assigned_to)
+    && team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)
     && (ui.isStaffPrivate(ctx) || visibility.isCommonTicket(ticket)) ? ticket : null;
 }
 
@@ -44,7 +44,7 @@ async function validForClose(ctx: Context, ticketId: number, expectedOwner: stri
   const actor = ctx.from.id.toString();
   const ticket = await db.getTicketById(ticketId, null);
   return ticket && ACTIVE.includes(ticket.status) && team.canPerformAction(actor, 'reply')
-    && team.canManageTicket(actor, ticket.assigned_to) && (ticket.assigned_to ?? null) === (expectedOwner ?? null)
+    && team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id) && (ticket.assigned_to ?? null) === (expectedOwner ?? null)
     && (expectedRoutingVersion == null ? !ticket.routing : ticket.routing?.version === expectedRoutingVersion)
     && (ui.isStaffPrivate(ctx) || visibility.isCommonTicket(ticket)) ? ticket : null;
 }
@@ -139,7 +139,7 @@ export async function start(ctx: Context, ticketId: number): Promise<boolean> {
  */
 export async function startClose(ctx: Context, ticket: ISupportee): Promise<boolean> {
   const actor = ctx.from.id.toString();
-  if (!ACTIVE.includes(ticket.status) || !team.canPerformAction(actor, 'reply') || !team.canManageTicket(actor, ticket.assigned_to)) {
+  if (!ACTIVE.includes(ticket.status) || !team.canPerformAction(actor, 'reply') || !team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)) {
     await notify(ctx, 'Закрыть может владелец активной заявки, руководитель или администратор.', true); return true;
   }
   return beginIntent(ctx, ticket, 'close');
@@ -149,13 +149,13 @@ export async function view(ctx: Context, ticketId: number): Promise<boolean> {
   const actor = ctx.from.id.toString();
   const ticket = await db.getTicketById(ticketId, null);
   // Closed cases stay readable to everyone who may see the ticket, including after a reopen.
-  if (!ticket || !(team.canManageTicket(actor, ticket.assigned_to) || visibility.canViewTicket(actor, ticket))) {
+  if (!ticket || !(team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id) || visibility.canViewTicket(actor, ticket))) {
     await ctx.answerCbQuery('Решение недоступно: нет доступа к заявке.', true); return true;
   }
   const resolution = await db.getTicketResolution(ticketId);
   const latest = resolution?.versions?.[resolution.versions.length - 1];
   if (!latest) { await ctx.answerCbQuery('Сохранённое решение не найдено.', true); return true; }
-  const canEdit = ticket.status === 'closed' && team.canManageTicket(actor, ticket.assigned_to);
+  const canEdit = ticket.status === 'closed' && team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id);
   await ui.answerForTicket(ctx, ticket, `<b>Решение · заявка № ${ticketId}</b>\nВерсия: ${latest.version} из ${resolution!.versions.length}${latest.closure ? ' · записано при закрытии' : ''}\nАвтор: ${ui.e(staffDisplayName(latest.author_id))}\nЗаписано: ${ui.e(stamp(latest.saved_at))}\n\n<b>Причина</b>\n${ui.e(latest.cause)}\n\n<b>Что сделали</b>\n${ui.e(latest.actions)}\n\n<b>Как проверили результат</b>\n${latest.check ? ui.e(latest.check) : 'не указано'}\n\nЭто внутренний случай, записанный сотрудником, а не автоматически одобренный навык.`, [
     ...(canEdit ? [[{ text: '✏️ Изменить решение', callback_data: `rs:start:${ticketId}` }]] : []),
     [{ text: '⬅️ К заявке', callback_data: `tc:open:${ticketId}` }, ui.STAFF_HOME],

@@ -24,6 +24,9 @@ async function requireRepliedTicket(ctx: Context): Promise<ISupportee | null> {
     await middleware.reply(ctx, 'Reply to a ticket message.');
     return null;
   }
+  if (ticket.routing?.team_id && !visibility.canViewTicket(String(ctx.from.id), ticket)) {
+    await middleware.reply(ctx, 'Заявка недоступна.'); return null;
+  }
   if (ctx.chat.type !== 'private' && (!visibility.isCommonTicket(ticket) || ticket.common_visible_since || ticket.routing?.audit?.some(event => event.type === 'ticket.routing_common'))) {
     await middleware.reply(ctx, 'Откройте личную карточку в боте.'); return null;
   }
@@ -41,7 +44,7 @@ async function requireManageableTicket(
     await middleware.reply(ctx, `You do not have permission to ${action}.`);
     return null;
   }
-  if (!team.canManageTicket(actorId, ticket.assigned_to)) {
+  if (!team.canManageTicket(actorId, ticket.assigned_to, ticket.routing?.team_id)) {
     await middleware.reply(ctx, ticket.assigned_to
       ? 'This ticket is owned by another engineer.'
       : 'Take the ticket first with /take.');
@@ -119,7 +122,7 @@ export async function queueCommand(ctx: Context): Promise<void> {
     return;
   }
 
-  if (!team.canManageTicket(actorId, ticket.assigned_to)) {
+  if (!team.canManageTicket(actorId, ticket.assigned_to, ticket.routing?.team_id)) {
     await middleware.reply(ctx, ticket.assigned_to
       ? 'Only the ticket owner, a supervisor, or an admin can change its queue.'
       : 'Take the ticket first with /take.');

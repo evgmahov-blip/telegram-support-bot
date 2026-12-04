@@ -30,6 +30,7 @@ export interface RoutingAudit {
   from: string | null; to: string | null; version: number;
 }
 export interface TicketRouting {
+  team_id?: string;
   state: 'common' | 'offered' | 'accepted'; version: number; offered_to: string | null;
   first_offered_at: Date | null; deadline_at: Date | null; reminder_at: Date | null;
   policy: RoutingPolicy | null; transfers: number;

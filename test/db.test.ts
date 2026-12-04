@@ -332,7 +332,7 @@ describe('Database Module', () => {
   describe('declared organization, visibility scope and closure explanation', () => {
     const chain = () => { const c: any = {}; c.sort = jest.fn(() => c); c.skip = jest.fn(() => c); c.limit = jest.fn(() => c);
       c.lean = jest.fn().mockResolvedValue([]); return c; };
-    const common = { $and: [{ 'routing.state': { $ne: 'offered' } }, { $or: [{ assigned_to: null }, { common_visible: true }] }] };
+    const common = { $and: [{ 'routing.team_id': null }, { 'routing.state': { $ne: 'offered' } }, { $or: [{ assigned_to: null }, { common_visible: true }] }] };
     const active = { status: { $in: ['open', 'waiting_user'] } };
 
     it('snapshots the declared organization only on the new ticket document', async () => {
@@ -350,12 +350,18 @@ describe('Database Module', () => {
       expect(mockFind).toHaveBeenLastCalledWith({ $and: [{ ...active, assigned_to: '42', 'routing.state': { $ne: 'offered' } }, common] });
       await db.listStaffTickets('closed', '43', 0, 7, 6);
       expect(mockFind).toHaveBeenLastCalledWith({ $and: [{ status: 'closed' },
-        { $or: [{ assigned_to:'43' }, { 'routing.state':'offered', 'routing.offered_to':'43' }, common] }] });
+        { $or: [common, { 'routing.team_id': { $in: [] }, 'routing.state': 'common', assigned_to: null }, { $and: [
+          { $or: [{ 'routing.team_id': null }, { 'routing.team_id': { $in: [] } }] },
+          { $or: [{ assigned_to:'43' }, { 'routing.state':'offered', 'routing.offered_to':'43' }] },
+        ] }] }] });
       await db.listStaffTickets('active', '50', 0, 7, 6, 'all');
       expect(mockFind).toHaveBeenLastCalledWith(active);
       await db.listStaffTickets('common', '43', 0, 7, 6, 'visible');
       expect(mockFind).toHaveBeenLastCalledWith({ $and: [{ ...active, ...common },
-        { $or: [{ assigned_to:'43' }, { 'routing.state':'offered', 'routing.offered_to':'43' }, common] }] });
+        { $or: [common, { 'routing.team_id': { $in: [] }, 'routing.state': 'common', assigned_to: null }, { $and: [
+          { $or: [{ 'routing.team_id': null }, { 'routing.team_id': { $in: [] } }] },
+          { $or: [{ assigned_to:'43' }, { 'routing.state':'offered', 'routing.offered_to':'43' }] },
+        ] }] }] });
     });
 
     it('changing the declaration clears confirmation atomically and retains the previous binding in audit', async () => {
