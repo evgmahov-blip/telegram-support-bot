@@ -111,8 +111,9 @@ async function detail(ctx: Context, s: SettingsSnapshot, t: ServiceTeam, notice 
   await screen(ctx, '<b>' + e(t.name) + '</b>\n' + notice + 'Инженеры: ' + t.members.length + '\nОрганизации: ' + t.organizations.length, [
     ['👥 Состав команды', c => members(c, s, { ...t, members: [...t.members] })],
     ['Организации', c => organizations(c, s, t)],
-    ['Изменить название', c => namePrompt(c, 'Новое название команды', 64, (c, name) =>
-      screen(c, 'Переименовать команду в «' + e(name) + '»?', [['Сохранить', c => storeTeam(c, s, { ...t, name })]], ['Отмена', c => detail(c, s, t)]), ['Отмена', c => detail(c, s, t)])],
+    ['Изменить название', c => namePrompt(c, 'Новое название команды', 64, async (c, name) => {
+      await screen(c, 'Переименовать команду в «' + e(name) + '»?', [['Сохранить', c => storeTeam(c, s, { ...t, name })]], ['Отмена', c => detail(c, s, t)]);
+    }, ['Отмена', c => detail(c, s, t)])],
   ], ['⬅️ Все команды', c => teams(c, s)]);
 }
 
