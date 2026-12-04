@@ -60,3 +60,15 @@ it('rechecks role revocation on save',async()=>{
   const start=await readRoutingSettings('admin',file);allowed.delete('admin');
   await expect(saveRoutingSetting('admin',start.etag,'acceptance_minutes',20,file)).rejects.toThrow('settings_forbidden');
 });
+
+it('persists team assignments, rejects duplicate organization ownership and preserves the previous revision', async () => {
+  const org = { authority:'support-bot', instance:'service-queue', id:'13345678-1234-4234-8234-123456789abc' };
+  const ops = { id:'ops', name:'Поддержка', members:['17'], organizations:[org] };
+  const start = await readRoutingSettings('admin',file);
+  const saved = await saveRoutingSetting('admin',start.etag,'service_teams',[ops],file);
+  expect((await readRoutingSettings('admin',file)).service_teams).toEqual([ops]);
+  expect(saved.history[0]).toMatchObject({ actor:'admin', field:'service_teams', after:[ops] });
+  await expect(saveRoutingSetting('admin',saved.etag,'service_teams',[ops,{...ops,id:'other'}],file))
+    .rejects.toThrow('organization_has_two_teams');
+  expect((await readRoutingSettings('admin',file)).etag).toBe(saved.etag);
+});

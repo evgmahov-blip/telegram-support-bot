@@ -1,4 +1,5 @@
 import cache from './cache';
+import { memberTeams, serviceTeams } from './service-teams';
 import * as team from './team';
 import * as middleware from './middleware';
 import * as log from './logger';
@@ -13,7 +14,7 @@ type VisibleTicket = Pick<ISupportee, 'assigned_to'> & { common_visible?: boolea
  * its owner/supervisor. Everything else is personal to its owner.
  */
 export function isCommonTicket(ticket: VisibleTicket): boolean {
-  if (ticket.routing?.state === 'offered') return false;
+  if (ticket.routing?.team_id || ticket.routing?.state === 'offered') return false;
   return !ticket.assigned_to || ticket.common_visible === true;
 }
 
@@ -24,6 +25,10 @@ export function isCommonTicket(ticket: VisibleTicket): boolean {
 export function canViewTicket(actorId: string, ticket: VisibleTicket): boolean {
   const role = team.getStaffRole(actorId);
   if (role === 'admin' || role === 'supervisor') return true;
+  if (ticket.routing?.team_id) {
+    if (role !== 'agent' || !memberTeams(actorId).includes(ticket.routing.team_id)) return false;
+    return ticket.routing.state === 'common' || ticket.assigned_to === actorId || ticket.routing.offered_to === actorId;
+  }
   return role === 'agent' && (ticket.assigned_to === actorId || (ticket.routing?.state === 'offered' && ticket.routing.offered_to === actorId) || isCommonTicket(ticket));
 }
 
@@ -66,20 +71,43 @@ export async function freshTicket(ticket: ISupportee): Promise<ISupportee | null
     || withDefault(current.pending_reply_version, 0) !== withDefault(ticket.pending_reply_version, 0)
     || +new Date(current.common_visible_since ?? 0) !== +new Date(ticket.common_visible_since ?? 0)
     || withDefault(current.common_visible, false) !== withDefault(ticket.common_visible, false)
+    || current.routing?.team_id !== ticket.routing?.team_id
     || current.routing?.version !== ticket.routing?.version
     || current.routing?.state !== ticket.routing?.state) return null;
   return current;
 }
 
+export async function deliverToTeamQueue(ticket: ISupportee, send: (staffId: string) => Promise<string | null>): Promise<string | null> {
+  const r = ticket.routing;
+  if (!r?.team_id || r.state !== 'common' || ticket.assigned_to) return null;
+  const members = serviceTeams().find(t => t.id === r.team_id)?.members ?? [];
+  let delivered: string | null = null;
+  for (const id of members) {
+    if (!await freshTicket(ticket)) break;
+    if (!team.getStaffRole(id) || !canViewTicket(id, ticket)) continue;
+    try {
+      const result = await send(id);
+      if (result) delivered = result;
+    } catch (error) { log.error('Team queue notification failed:', error); }
+  }
+  return delivered;
+}
+
 /** Personal delivery has no shared fallback, including diagnostic notices. */
 export async function notifyTicketStaff(ticket: ISupportee, text: string, extra: Record<string, unknown> = {},
-  _sharedFallbackNotice?: string): Promise<{ route: 'shared' | 'owner' | 'undelivered'; messageId: string | null }> {
+  _sharedFallbackNotice?: string): Promise<{ route: 'shared' | 'owner' | 'team' | 'undelivered'; messageId: string | null }> {
   const current = await freshTicket(ticket);
   if (!current) return { route: 'undelivered', messageId: null };
   if (isCommonTicket(current)) {
     const messageId = await middleware.sendMessage(cache.config.staffchat_id, cache.config.staffchat_type, text, { disable_notification: true, ...extra });
     return { route: 'shared', messageId };
   }
+  if (current.routing?.team_id && current.routing.state === 'common') {
+    const messageId = await deliverToTeamQueue(current, id => sendToStaffPrivate(id, text, extra));
+    return { route: messageId ? 'team' : 'undelivered', messageId };
+  }
+  const recipient = current.routing?.offered_to ?? current.assigned_to;
+  if (current.routing?.team_id && (!recipient || !canViewTicket(recipient, current))) return { route: 'undelivered', messageId: null };
   const messageId = await sendToStaffPrivate(current.routing?.state === 'offered' ? current.routing.offered_to : current.assigned_to, text, extra);
   if (messageId) return { route: 'owner', messageId };
   log.error('Personal ticket delivery unavailable');

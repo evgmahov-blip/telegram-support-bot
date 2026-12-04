@@ -12,6 +12,10 @@ export function authorityUpdate(values: Record<string, unknown>): any {
     ...(invalidateCompose ? { $inc: { pending_reply_version: 1 } } : {}) };
   const keys = Object.keys(values).filter(k => ['status', 'assigned_to', 'category'].includes(k));
   const differs = keys.map(key => ({ $ne: [{ $ifNull: [`$${key}`, null] }, { $literal: values[key] }] }));
+  if ('routing' in values) {
+    const teamId = (values.routing as { team_id?: string } | null)?.team_id ?? null;
+    differs.push({ $ne: [{ $ifNull: ['$routing.team_id', null] }, { $literal: teamId }] });
+  }
   return [{ $set: {
     ...retired,
     ...(invalidateCompose ? { pending_reply_version: { $add: [{ $ifNull: ['$pending_reply_version', 0] }, 1] } } : {}),

@@ -24,6 +24,9 @@ async function requireRepliedTicket(ctx: Context): Promise<ISupportee | null> {
     await middleware.reply(ctx, 'Reply to a ticket message.');
     return null;
   }
+  if (ticket.routing?.team_id && !visibility.canViewTicket(String(ctx.from.id), ticket)) {
+    await middleware.reply(ctx, 'Заявка недоступна.'); return null;
+  }
   if (ctx.chat.type !== 'private' && (!visibility.isCommonTicket(ticket) || ticket.common_visible_since || ticket.routing?.audit?.some(event => event.type === 'ticket.routing_common'))) {
     await middleware.reply(ctx, 'Откройте личную карточку в боте.'); return null;
   }

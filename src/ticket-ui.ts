@@ -1,3 +1,4 @@
+import { serviceTeams, memberTeams } from './service-teams';
 import cache from './cache';
 import { presentAfterWrite } from './write-presentation';
 import * as db from './db';
@@ -47,11 +48,15 @@ const eventName: Record<string, string> = {
 const doneText: Record<string, string> = { close: 'Заявка закрыта:', xfer: 'Заявка передана:', cancel: 'Ожидание ответа отменено:',
   share: 'Заявка стала общей:', unshare: 'Заявка стала личной:' };
 // Screens that can carry personal-ticket data open only in the actor's private chat with the bot.
-const PERSONAL_VIEWS = new Set(['mine', 'offered', 'active', 'closed']);
-const LIST_VIEWS = new Set(['new', 'mine', 'offered', 'common', 'active', 'closed']);
+const PERSONAL_VIEWS = new Set(['team', 'mine', 'offered', 'active', 'closed']);
+const LIST_VIEWS = new Set(['team', 'new', 'mine', 'offered', 'common', 'active', 'closed']);
 
 /** Event label for history rows; bounded numbers only, no free text from metadata. */
 function eventLabel(type: string, metadata?: Record<string, any>): string {
+  if (type === 'ticket.routing_transferred' && metadata?.reason === 'team_transfer') {
+    const display = (id: string) => serviceTeams().find(t => t.id === id)?.name ?? id;
+    return 'Передача между командами: ' + (display(metadata.from) || 'без команды') + ' → ' + display(metadata.to);
+  }
   if (type === 'ticket.client_linked') return 'Связь с профилем клиента: ' + String(metadata?.client_id || '—');
   const version = Number(metadata?.resolution_version ?? metadata?.version);
   const suffix = Number.isSafeInteger(version) && version > 0 ? ` (решение, версия ${version})` : '';
@@ -137,7 +142,7 @@ async function staffButtons(t: ISupportee) {
     [{ text: '🔒 Закрыть', callback_data: `tc:closeask:${id}` }],
     ...(t.assigned_to ? [[t.common_visible
       ? { text: '🔒 Сделать личной', callback_data: `tc:unshare:${id}` }
-      : { text: '🤝 Сделать общей', callback_data: `tc:share:${id}` }]] : []),
+      : { text: t.routing?.team_id ? 'Вернуть в очередь команды' : '🤝 Сделать общей', callback_data: `tc:share:${id}` }]] : []),
     ...(engineerUI.engineerOffered(t) ? [[{ text: 'ИИ-инженер', callback_data: `ae:${engineerUI.engineerCanStart(t) ? 'start' : 'view'}:${id}` }]] : []),
     ...(t.ai_engineer ? [[{ text: 'Заключение ИИ', callback_data: `ae:view:${id}` }]] : []),
     [{ text: '⬅️ Назад', callback_data: 'tm:common:0' }, STAFF_HOME],
@@ -145,7 +150,15 @@ async function staffButtons(t: ISupportee) {
 }
 
 async function privateButtons(ticket: ISupportee): Promise<Button[][]> {
-  const rows = (await staffButtons(ticket)).inline_keyboard;
+  const r = ticket.routing;
+  const rows = r?.state === 'offered' ? [[
+    { text: 'Взять', callback_data: `rt:take:${ticket.ticketId}:${r.version}` },
+    { text: 'Передать коллеге', callback_data: `rt:transfer:${ticket.ticketId}:${r.version}` },
+    { text: r.team_id ? 'Вернуть в очередь команды' : 'Сделать общей', callback_data: `rt:common:${ticket.ticketId}:${r.version}` },
+  ]] : (await staffButtons(ticket)).inline_keyboard;
+  if (ticket.status !== 'closed' && serviceTeams().some(t => t.id !== ticket.routing?.team_id)) {
+    rows.unshift([{ text: 'Передать другой команде', callback_data: `tc:teams:${ticket.ticketId}` }]);
+  }
   const version = ticket.routing?.version ?? +new Date(ticket.updated_at);
   return rows.map(row => row.map(button => ({ ...button,
     ...(button.callback_data?.startsWith('tc:') && !/^tc:(open|h):/.test(button.callback_data)
@@ -185,6 +198,7 @@ export async function cardText(ticket: ISupportee, viewerId?: string, publicCard
     `Клиент: ${e(client)}`,
     `Связь с профилем: ${e(ticket.linked_client_id || 'без клиента')} (не адрес доставки)`,
     ticket.declared_organization ? `Организация (со слов клиента): ${e(ticket.declared_organization)}` : '',
+    ticket.routing?.team_id ? 'Команда: ' + e(serviceTeams().find(t => t.id === ticket.routing?.team_id)?.name ?? ticket.routing.team_id) : '',
     ticket.organization_ref && ticket.organization_binding_version ? 'Привязка организации: подтверждена человеком' : 'Привязка организации: не подтверждена',
     manual && ticket.external_contact ? `Контакт: ${e(ticket.external_contact)}` : '',
     ticket.assigned_to && ticket.common_visible ? 'Видимость: общая' : '',
@@ -202,7 +216,7 @@ export async function refreshStaffCard(ticketId: number): Promise<void> {
     if (typeof db.getTicketById !== 'function') return;
     let ticket = await db.getTicketById(ticketId, null);
     if (!ticket) return;
-    if (ticket.routing?.state === 'offered' && !ticket.staff_card_message_id) return;
+    if ((ticket.routing?.team_id || ticket.routing?.state === 'offered') && !ticket.staff_card_message_id) return;
     if (ticket.staff_card_message_id && ticket.staff_card_chat_id) {
       const cardChatId = ticket.staff_card_chat_id;
       const cardMessageId = ticket.staff_card_message_id;
@@ -457,8 +471,10 @@ async function renderTicketOnClickedCard(ctx: Context, ticket: ISupportee, outco
 async function dashboardTabs(actor: string, scope: db.StaffListScope, selected: db.StaffListView): Promise<Button[][]> {
   const views: db.StaffListView[] = ['mine', 'offered', 'common'];
   const counts = await Promise.all(views.map(v => typeof db.countStaffTickets === 'function' ? db.countStaffTickets(v, actor, scope) : null));
-  return views.map((v, i) => [{ text: (v === selected ? '✓ ' : '') + ['🔵 Мои в работе', '⏳ Ожидают принятия', '🟢 Общие'][i]
+  const tabs = views.map((v, i) => [{ text: (v === selected ? '✓ ' : '') + ['🔵 Мои в работе', '⏳ Ожидают принятия', '🟢 Общие'][i]
     + (counts[i] == null ? '' : ` (${counts[i]})`), callback_data: `tm:${v}:0` }]);
+  if (memberTeams(actor).length) tabs.push([{ text: 'Очередь моей команды', callback_data: 'tm:team:0' }]);
+  return tabs;
 }
 
 async function staffList(ctx: Context, view: db.StaffListView, page: number) {
@@ -484,7 +500,7 @@ async function staffList(ctx: Context, view: db.StaffListView, page: number) {
   }
   rows.push([{ text: '🔄 Обновить', callback_data: `tm:${view}:${page}` }, { text: '🏠 Главная', callback_data: 'tm:home:0' }]);
   const pageText = page > 0 || more ? `\nСтраница ${page + 1}` : '';
-  const label = ({mine:'Мои в работе', offered:'Ожидают принятия', common:'Общие', active:'Все активные', closed:'Закрытые', new:'Новые'} as const)[view];
+  const label = ({team:'Очередь моей команды', mine:'Мои в работе', offered:'Ожидают принятия', common:'Общие', active:'Все активные', closed:'Закрытые', new:'Новые'} as const)[view];
   const text = `<b>${label}</b>\n${list.length ? 'Заявки' : 'Заявок нет'}${pageText}`;
   if (toPrivate) await answerPrivately(ctx, text, rows);
   else await answer(ctx, text, rows);
@@ -692,6 +708,33 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
   if (!['open','h','xfer','close','closecancel','closehome','cancel'].includes(action) && !canonicalBinding && !privateStaff) {
     await refreshStaffCard(id); await ctx.answerCbQuery('Кнопка устарела. Откройте актуальную карточку.', true); return true;
   }
+  if (action === 'teams' || action === 'teamto') {
+    const recipient = ticket.routing?.state === 'offered' ? ticket.routing.offered_to : ticket.assigned_to;
+    if (!privateStaff || (recipient !== actor && !team.canPerformAction(actor, 'assign'))) {
+      await ctx.answerCbQuery('Передача доступна ответственному инженеру в личном чате.', true); return true;
+    }
+    if (action === 'teams') {
+      const choices = serviceTeams().filter(t => t.id !== ticket.routing?.team_id && t.members.some(routing.activeEngineer));
+      await ctx.answerCbQuery();
+      await answer(ctx, 'В какую команду передать заявку?', [
+        ...choices.map(t => [{ text: t.name, callback_data: `tc:teamto:${id}:${t.id}:v${version}` }]),
+        [{ text: 'Назад', callback_data: `tc:open:${id}` }],
+      ]);
+    } else {
+      const moved = await routing.moveToTeam(ticket, actor, p[3]);
+      if (!moved) { await ctx.answerCbQuery('Заявка или команда изменилась.', true); return true; }
+      await ctx.answerCbQuery('Заявка передана команде.');
+      await presentAfterWrite(ctx, async () => {
+        await routing.flushRoutingAudit(moved);
+        await visibility.notifyTicketStaff(moved, 'В очередь команды передана заявка № ' + id, {
+          reply_markup: kb([[{ text: 'Открыть заявку', callback_data: `tc:open:${id}` }]]),
+        });
+        await refreshStaffCard(id);
+        await answer(ctx, 'Заявка № ' + id + ' передана команде.', [[STAFF_HOME]]);
+      }, 'Передача сохранена. Обновите список заявок.');
+    }
+    return true;
+  }
   if (action === 'open') {
     const ownPanel = privateStaff || visibility.isCommonTicket(ticket);
     if (ownPanel) await ctx.answerCbQuery();
@@ -778,7 +821,7 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
     const pending = await db.getTicketById(id, null);
     if (!pending || !visibility.canViewTicket(actor, pending)) return true;
     const transferVersion = pending.routing?.version ?? +new Date(pending.updated_at);
-    const members = [...cache.staffMembers.values()];
+    const members = [...cache.staffMembers.values()].filter(m => !ticket.routing?.team_id || memberTeams(m.telegram_id).includes(ticket.routing.team_id));
     await answer(ctx, `Кому передать #T${id}?`, [
       ...members.map(m => [{ text: staffDisplayName(m.telegram_id), callback_data: `tc:xfer:${id}:${m.telegram_id}:${token}${privateStaff ? `:v${transferVersion}` : ''}` }]),
       [{ text: 'Отмена', callback_data: `tc:open:${id}` }, STAFF_HOME],
@@ -884,14 +927,9 @@ export async function refreshPrivateRoutingPanel(ctx: Context, ticketId: number)
   if (!t || !visibility.canViewTicket(actor, t)) {
     await answer(ctx, 'Заявка больше недоступна.', [[STAFF_HOME]]); return;
   }
-  const r = t.routing;
-  const offered = r?.state === 'offered' && (r.offered_to === actor || team.canPerformAction(actor, 'assign'));
   const text = await cardText(t, actor);
   const rows: Button[][] = [
-    ...(!offered ? await privateButtons(t) : []),
-    ...(offered ? [[{text:'Взять',callback_data:`rt:take:${ticketId}:${r.version}`},
-      {text:'Передать',callback_data:`rt:transfer:${ticketId}:${r.version}`},
-      {text:'Сделать общей',callback_data:`rt:common:${ticketId}:${r.version}`}]] : []),
+    ...await privateButtons(t),
     [{text:'🔄 Обновить / открыть карточку',callback_data:`tc:open:${ticketId}`}], [STAFF_HOME],
   ];
   if (!await visibility.freshTicket(t) || !visibility.canViewTicket(actor, t)) return;

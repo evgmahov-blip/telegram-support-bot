@@ -1,3 +1,4 @@
+import { memberTeams, organizationTeam, serviceTeams } from './service-teams';
 import { randomUUID } from 'crypto';
 import cache from './cache';
 import * as db from './db';
@@ -31,7 +32,19 @@ export async function planNewTicketRouting(userid: string, messenger: string, de
 Promise<import('./routing-contract').RoutingPlan> {
   const common = (reason: string) => ({ routing: commonRouting(reason, now) });
   let profile: db.IClientProfile | null;
-  try { profile = await db.getClientProfile(userid, messenger); } catch { return common('client_profile_unavailable'); }
+  try { profile = await db.getClientProfile(userid, messenger); } catch (error) {
+    if (serviceTeams().length) throw error;
+    return common('client_profile_unavailable');
+  }
+  if (profile?.service_org_ref) {
+    if (profile.organization !== declared) throw new Error('service_organization_changed');
+    // A manually verified support contact only selects its internal queue. No canonical ticket OrgRef or web access is issued.
+    const queue = organizationTeam(profile.service_org_ref);
+    if (!queue) throw new Error('service_organization_without_team');
+    const routing = { ...commonRouting('verified_service_contact', now), team_id: queue.id };
+    routing.audit[0].to = queue.id;
+    return { routing };
+  }
   if (!profile || profile.organization !== declared || profile.organization_verification !== 'confirmed' || !profile.confirmed_org_ref) return common('organization_unconfirmed');
   const owner = organizationRoutingOwner();
   if (!owner?.ticketPartitioningReady) return common('organization_owner_unavailable');
@@ -40,6 +53,12 @@ Promise<import('./routing-contract').RoutingPlan> {
     const org = await owner.getOrganization(profile.confirmed_org_ref);
     if (!org || !validRoutingOrgRef(org.org_ref, owner.registeredInstance) || org.org_ref.id !== profile.confirmed_org_ref.id
       || org.status !== 'active' || !Number.isSafeInteger(org.owner_version) || org.owner_version < 1) return common('organization_unavailable');
+    const queue = organizationTeam(org.org_ref);
+    if (queue) {
+      const routing = { ...commonRouting('organization_team', now), team_id: queue.id };
+      routing.audit[0].to = queue.id;
+      return { routing, organization_ref: org.org_ref, organization_owner_version: org.owner_version, organization_binding_version: profile.org_binding_version };
+    }
     const id = org.primary_engineer?.real_telegram_identity;
     if (!id || !activeEngineer(id)) return common('responsible_engineer_unavailable');
     if (messenger !== Messenger.TELEGRAM || cache.config.staffchat_type !== Messenger.TELEGRAM) return common('private_offer_transport_unavailable');
@@ -66,6 +85,8 @@ export async function routingCommand(ticketId: number, actor: string, expectedVe
   const t = await db.getTicketById(ticketId, null); const r = t?.routing;
   if (!t || !r || r.version !== expectedVersion || !['open','waiting_user'].includes(t.status)) return null;
   const role = team.getStaffRole(actor), manager = role === 'admin' || role === 'supervisor';
+  if (r.team_id && !manager && !memberTeams(actor).includes(r.team_id)) return null;
+  if (action === 'transfer' && r.team_id && !memberTeams(target ?? '').includes(r.team_id)) return null;
   if (r.state === 'offered' && (!r.deadline_at || +new Date(r.deadline_at) <= +now || t.assigned_to)) return null;
   const recipient = r.state === 'offered' ? r.offered_to : t.assigned_to;
   if (action === 'take') {
@@ -79,7 +100,7 @@ export async function routingCommand(ticketId: number, actor: string, expectedVe
     return cas(t, audit({ ...r, state: 'common', version: r.version + 1, offered_to: null,
       deadline_at: null, reminder_at: null, reminder: 'disabled' }, 'ticket.routing_common', actor,
     action === 'common' ? 'explicit_common' : 'transfer_limit', recipient, null, now), null,
-    action === 'common' ? { common_return_notice: { key: 'r' + (r.version + 1), state: 'pending', at: now, attempts: 0 } satisfies db.CommonReturnNotice } : {});
+    action === 'common' && !r.team_id ? { common_return_notice: { key: 'r' + (r.version + 1), state: 'pending', at: now, attempts: 0 } satisfies db.CommonReturnNotice } : {});
   }
   if (!target || target === recipient || !activeEngineer(target)) return null;
   let policy = r.policy, deadline = r.deadline_at, first = r.first_offered_at, reminderAt = r.reminder_at;
@@ -93,6 +114,23 @@ export async function routingCommand(ticketId: number, actor: string, expectedVe
     deadline_at: deadline, reminder_at: reminderAt, policy, transfers: r.state === 'offered' ? r.transfers + 1 : 0,
     delivery: 'pending', reminder: reminderAt ? 'pending' : 'disabled' }, 'ticket.routing_transferred', actor, 'offer_transferred', recipient, target, now), null);
 }
+export async function moveToTeam(ticket: ISupportee, actor: string, destination: string, now = new Date()): Promise<ISupportee | null> {
+  const r = ticket.routing;
+  const manager = team.canPerformAction(actor, 'assign');
+  const recipient = r?.state === 'offered' ? r.offered_to : ticket.assigned_to;
+  if (!activeEngineer(actor) || (!manager && (recipient !== actor || (r?.team_id && !memberTeams(actor).includes(r.team_id))))) return null;
+  if (r?.state === 'offered' && (!r.deadline_at || +new Date(r.deadline_at) <= +now)) return null;
+  const target = serviceTeams().find(t => t.id === destination);
+  if (!target || target.id === r?.team_id || !target.members.some(activeEngineer)) return null;
+  const next = { ...commonRouting('team_transfer', now), team_id: target.id, version: (r?.version ?? 0) + 1, audit: r?.audit ?? [] };
+  const changed = audit(next, 'ticket.routing_transferred', actor, 'team_transfer', r?.team_id ?? null, target.id, now);
+  const fields = { common_return_notice: null, common_visible_since: null };
+  if (r) return cas(ticket, changed, null, fields);
+  return await db.Supportee.findOneAndUpdate(
+    { ticketId: ticket.ticketId, status: active, assigned_to: ticket.assigned_to ?? null, routing: null, updated_at: ticket.updated_at },
+    authorityUpdate({ routing: changed, assigned_to: null, common_visible: false, ...fields }), { new: true });
+}
+
 export async function flushRoutingAudit(ticket: ISupportee): Promise<void> {
   for (const event of ticket.routing?.audit ?? []) await db.recordRoutingEvent(event.event_id, event.type, ticket.ticketId, event.actor,
     { reason: event.reason, from: event.from, to: event.to, routing_version: event.version, occurred_at: event.at });
@@ -120,7 +158,7 @@ export async function deliverOffer(ticket: ISupportee, send: OfferSender = defau
       + ' (' + r.policy!.schedule.timezone + ').\nЭто предложение, работа ещё не закреплена.';
     const result = await send(r.offered_to, text, { disable_notification: false, reply_markup: { inline_keyboard: [
       [{ text: 'Взять', callback_data: prefix + 'take' + suffix }, { text: 'Передать', callback_data: prefix + 'transfer' + suffix }],
-      [{ text: 'Сделать общей', callback_data: prefix + 'common' + suffix }],
+      [{ text: r.team_id ? 'Вернуть в очередь команды' : 'Сделать общей', callback_data: prefix + 'common' + suffix }],
     ] } });
     delivery = result ? 'delivered' : 'unknown';
   } catch (err) { delivery = definiteNonDelivery(err) ? 'undelivered' : 'unknown'; }
