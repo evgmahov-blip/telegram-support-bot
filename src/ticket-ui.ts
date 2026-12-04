@@ -1,3 +1,4 @@
+import { developmentCallback } from './development-dialog';
 import { leaveServiceMenu, serviceMenuCallback } from './service-team-menu';
 import { serviceTeams, memberTeams } from './service-teams';
 import cache from './cache';
@@ -455,6 +456,7 @@ export async function showStaffHome(ctx: Context, visibleFlow = false) {
 
 /** Staff home in the engineer's own bot DM. */
 export async function showStaffPrivateHome(ctx: Context) {
+  if (ctx.session) delete ctx.session.developmentPrompt;
   leaveServiceMenu(ctx);
   if (!isStaffPrivate(ctx)) return;
   await staffList(ctx, 'mine', 0);
@@ -499,6 +501,7 @@ async function staffList(ctx: Context, view: db.StaffListView, page: number) {
   if (privateSurface || toPrivate) {
     rows.push([{ text: '👁 Пример Rich HTML', callback_data: 'tm:richdemo:0' }]);
     rows.push([{ text: '📂 Все активные', callback_data: 'tm:active:0' }, { text: '✅ Закрытые', callback_data: 'tm:closed:0' }]);
+    if (privateSurface && team.canPerformAction(actor, 'manage_team')) rows.push([{ text: 'Разработка', callback_data: 'dev:home' }]);
     if (team.canPerformAction(actor, 'manage_team')) rows.push([{ text: '👥 Инженеры', callback_data: 'sn:list:0' }], [{ text: '⚙️ Настройки', callback_data: 'cfg:home' }]);
   }
   rows.push([{ text: '🔄 Обновить', callback_data: `tm:${view}:${page}` }, { text: '🏠 Главная', callback_data: 'tm:home:0' }]);
@@ -574,6 +577,8 @@ async function history(ctx: Context, ticket: ISupportee, page: number, staff: bo
 export async function handleCallback(ctx: Context): Promise<boolean> {
   const data = ctx.callbackQuery.data || '';
   if (Buffer.byteLength(data, 'utf8') > 64) { await ctx.answerCbQuery('Некорректная кнопка.', true); return true; }
+  if (ctx.session && ctx.chat?.type === 'private') delete ctx.session.developmentPrompt;
+  if (data.startsWith('dev:')) { leaveServiceMenu(ctx); return developmentCallback(ctx); }
   if (data.startsWith('st:')) return serviceMenuCallback(ctx);
   leaveServiceMenu(ctx);
   if (data.startsWith('rt:')) return routingAdmin.handleRoutingCallback(ctx);

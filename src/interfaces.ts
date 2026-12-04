@@ -8,6 +8,7 @@ export interface ModeData {
 }
 
 export interface SessionData {
+  developmentPrompt?: { messageId: string; token: string };
   admin: boolean | null;
   mode: string | null;
   modeData: ModeData;

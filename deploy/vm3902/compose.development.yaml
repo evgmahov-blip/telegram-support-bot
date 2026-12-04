@@ -1,0 +1,11 @@
+services:
+  supportbot:
+    environment:
+      SUPPORT_DEV_AOR_ORIGIN: ${SUPPORT_DEV_AOR_ORIGIN:?set the private HTTPS origin}
+      SUPPORT_DEV_AOR_TOKEN_FILE: /run/secrets/support_development
+    secrets:
+      - support_development
+
+secrets:
+  support_development:
+    file: ${SUPPORT_DEV_AOR_SECRET_PATH:?set the protected credential file path}
