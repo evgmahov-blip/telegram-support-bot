@@ -1,3 +1,4 @@
+import { developmentInput } from '../../development-dialog';
 import { richRejected } from '../../ticket-rich-ui';
 import { Bot, Context as GrammyContext, SessionFlavor, session } from 'grammy';
 import { Addon, Context, Messenger, ModeData, SessionData } from '../../interfaces';
@@ -306,7 +307,9 @@ class TelegramAddon implements Addon {
           `_Dev mode is on: You might notice some delay in messages, no replies or other errors._`
         );
       }
-      await permissions.checkPermissions(typedCtx, next, cache.config);
+      await permissions.checkPermissions(typedCtx, async () => {
+        if (!await developmentInput(typedCtx)) await next();
+      }, cache.config);
     });
 
     const keys = inline.initInline(this);
