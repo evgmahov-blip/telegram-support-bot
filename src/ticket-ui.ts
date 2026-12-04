@@ -1,3 +1,4 @@
+import { leaveServiceMenu, serviceMenuCallback } from './service-team-menu';
 import { serviceTeams, memberTeams } from './service-teams';
 import cache from './cache';
 import { presentAfterWrite } from './write-presentation';
@@ -454,6 +455,7 @@ export async function showStaffHome(ctx: Context, visibleFlow = false) {
 
 /** Staff home in the engineer's own bot DM. */
 export async function showStaffPrivateHome(ctx: Context) {
+  leaveServiceMenu(ctx);
   if (!isStaffPrivate(ctx)) return;
   await staffList(ctx, 'mine', 0);
 
@@ -572,6 +574,8 @@ async function history(ctx: Context, ticket: ISupportee, page: number, staff: bo
 export async function handleCallback(ctx: Context): Promise<boolean> {
   const data = ctx.callbackQuery.data || '';
   if (Buffer.byteLength(data, 'utf8') > 64) { await ctx.answerCbQuery('Некорректная кнопка.', true); return true; }
+  if (data.startsWith('st:')) return serviceMenuCallback(ctx);
+  leaveServiceMenu(ctx);
   if (data.startsWith('rt:')) return routingAdmin.handleRoutingCallback(ctx);
   if (data.startsWith('cfg:')) return routingAdmin.handleAdminCallback(ctx);
   if (data === 'noop') { await ctx.answerCbQuery('Это номер страницы. Используйте стрелки для перехода.', true); return true; }

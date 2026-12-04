@@ -1,3 +1,4 @@
+import { serviceMenuInput } from './service-team-menu';
 import * as db from './db';
 import cache from './cache';
 import * as staff from './staff';
@@ -32,6 +33,7 @@ const shouldReplyWithCategoryKeyboard = (ctx: Context): boolean => {
  */
 async function handlePrivateInput(ctx: Context): Promise<boolean> {
   if (ctx.chat?.type !== 'private' || !ctx.message) return false;
+  if (await serviceMenuInput(ctx)) return true;
   if (team.getStaffRole(String(ctx.from?.id))) {
     await staff.chat(ctx);
     return true;
