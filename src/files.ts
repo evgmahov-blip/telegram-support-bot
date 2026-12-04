@@ -1,7 +1,7 @@
 import * as db from './db';
 import cache from './cache';
 import { reply, sendMessage } from './middleware';
-import { Addon, Context } from './interfaces';
+import { Addon, Context, Messenger } from './interfaces';
 import { ISupportee } from './db';
 import * as ticketState from './ticket-state';
 import * as team from './team';
@@ -72,7 +72,7 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
       await reply(ctx, config.language.ticketClosedError);
       return;
     }
-    if (!team.canManageTicket(actorId, ticket.assigned_to)) {
+    if (!team.canManageTicket(actorId, ticket.assigned_to, ticket.routing?.team_id)) {
       await reply(ctx, ticket.assigned_to
         ? 'Эта заявка назначена другому сотруднику.'
         : 'Сначала возьмите заявку командой /take.');
@@ -96,6 +96,10 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
     }
   }
 
+  if (ticket.routing?.team_id && (ticket.messenger !== Messenger.TELEGRAM || ctx.messenger !== Messenger.TELEGRAM
+    || config.staffchat_type !== Messenger.TELEGRAM)) {
+    await reply(ctx, 'Вложения по командным заявкам доступны через Telegram.'); return;
+  }
   if (!staffInput && ticket.routing?.state === 'offered') {
     await routing.deliverOffer(ticket);
     const offered = await db.getTicketById(ticket.ticketId, null);
@@ -159,7 +163,7 @@ async function fileHandler(type: string, bot: Addon, ctx: Context) {
 
   try {
     const live = await visibility.freshTicket(ticket);
-    if (!live || (staffInput && !team.canManageTicket(String(ctx.from.id), live.assigned_to))) {
+    if (!live || (staffInput && !team.canManageTicket(String(ctx.from.id), live.assigned_to, live.routing?.team_id))) {
       await reply(ctx, 'Заявка изменилась. Файл не отправлен, повторите отправку.');
       return;
     }

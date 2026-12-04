@@ -44,7 +44,7 @@ async function requireManageableTicket(
     await middleware.reply(ctx, `You do not have permission to ${action}.`);
     return null;
   }
-  if (!team.canManageTicket(actorId, ticket.assigned_to)) {
+  if (!team.canManageTicket(actorId, ticket.assigned_to, ticket.routing?.team_id)) {
     await middleware.reply(ctx, ticket.assigned_to
       ? 'This ticket is owned by another engineer.'
       : 'Take the ticket first with /take.');
@@ -122,7 +122,7 @@ export async function queueCommand(ctx: Context): Promise<void> {
     return;
   }
 
-  if (!team.canManageTicket(actorId, ticket.assigned_to)) {
+  if (!team.canManageTicket(actorId, ticket.assigned_to, ticket.routing?.team_id)) {
     await middleware.reply(ctx, ticket.assigned_to
       ? 'Only the ticket owner, a supervisor, or an admin can change its queue.'
       : 'Take the ticket first with /take.');

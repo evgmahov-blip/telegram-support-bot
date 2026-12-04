@@ -78,11 +78,16 @@ export async function saveRoutingSetting(actor: string, etag: string, field: Set
     requireAdmin(actor); // Revalidate at the actual write boundary.
     if (hash(await fs.readFile(file, 'utf8')) !== etag) throw new Error('settings_stale');
     await fs.rename(temp, file); temp = null;
-    const dir = await fs.open(path.dirname(file), 'r');
-    try { await dir.sync(); } finally { await dir.close(); }
+    if (field === 'service_teams') cache.config.service_teams = next as ServiceTeam[];
+    try {
+      const dir = await fs.open(path.dirname(file), 'r');
+      try { await dir.sync(); } finally { await dir.close(); }
+    } catch (error) {
+      if (field === 'service_teams') throw new Error('team_settings_durability_unknown', { cause: error });
+      throw error;
+    }
     const result = await readRoutingSettings(actor, file);
     // Runtime projection updates only after durable persistence; existing offers keep their own snapshot.
-    cache.config.service_teams = result.service_teams;
     cache.config.routing = { acceptance_minutes: result.acceptance_minutes, reminder_before_minutes: result.reminder_before_minutes };
     if (result.schedule) cache.config.web_chat = { ...cache.config.web_chat, business_hours: result.schedule };
     await flushRoutingSettingsAudit(file).catch(err => log.error('Routing settings audit remains pending:', err));

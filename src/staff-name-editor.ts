@@ -77,6 +77,7 @@ export async function handleCallback(ctx: Context, p: string[]): Promise<boolean
         team_owner_protected: 'Нельзя отключить или понизить владельца.',
         team_self_change_denied: 'Изменять собственные полномочия запрещено.',
         team_last_admin: 'Нельзя отключить последнего администратора.',
+        team_last_engineer: 'Сначала добавьте другого действующего инженера в команду.',
         team_has_assignments: 'Сначала передайте активные заявки и предложения инженера.',
         team_already_connected: 'Инженер уже подключён. Откройте его карточку.',
         team_finish_ticket_input: 'Сначала завершите или отмените ввод заявки.',

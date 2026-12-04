@@ -62,6 +62,7 @@ function eventLabel(type: string, metadata?: Record<string, any>): string {
   const suffix = Number.isSafeInteger(version) && version > 0 ? ` (решение, версия ${version})` : '';
   if (type === 'ticket.closed') return `Заявка закрыта${suffix}`;
   if (type === 'ticket.resolution_saved') return `Сохранено решение заявки${suffix}`;
+  if (type === 'ticket.visibility_changed' && metadata?.team_id) return 'Заявка возвращена в очередь команды';
   if (type === 'ticket.visibility_changed') return metadata?.common ? 'Заявка сделана общей' : 'Заявка сделана личной';
   return eventName[type] || 'Изменение заявки';
 }
@@ -156,7 +157,7 @@ async function privateButtons(ticket: ISupportee): Promise<Button[][]> {
     { text: 'Передать коллеге', callback_data: `rt:transfer:${ticket.ticketId}:${r.version}` },
     { text: r.team_id ? 'Вернуть в очередь команды' : 'Сделать общей', callback_data: `rt:common:${ticket.ticketId}:${r.version}` },
   ]] : (await staffButtons(ticket)).inline_keyboard;
-  if (ticket.status !== 'closed' && serviceTeams().some(t => t.id !== ticket.routing?.team_id)) {
+  if (ticket.status !== 'closed' && routing.supportsTeamRouting(ticket.messenger) && serviceTeams().some(t => t.id !== ticket.routing?.team_id)) {
     rows.unshift([{ text: 'Передать другой команде', callback_data: `tc:teams:${ticket.ticketId}` }]);
   }
   const version = ticket.routing?.version ?? +new Date(ticket.updated_at);
@@ -752,7 +753,7 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
       ...(!current.assigned_to ? [[{ text: 'Взять', callback_data: 'rt:take:' + id + ':' + route.version }]] : []),
       ...((route.offered_to === actor || current.assigned_to === actor || team.canPerformAction(actor, 'assign')) ? [
         [{ text: 'Передать', callback_data: 'rt:transfer:' + id + ':' + route.version },
-          { text: 'Сделать общей', callback_data: 'rt:common:' + id + ':' + route.version }],
+          { text: route.team_id ? 'Вернуть в очередь команды' : 'Сделать общей', callback_data: 'rt:common:' + id + ':' + route.version }],
       ] : []),
     ] : [];
     const rows: Button[][] = privateStaff ? await privateButtons(current) : [
@@ -771,20 +772,20 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
   if (action === 'take') {
     const changed = ticket.routing ? await routing.routingCommand(id, actor, ticket.routing.version, 'take') : await ownership.takeTicket(id, actor); if (!changed) { await ctx.answerCbQuery('Заявка уже взята или неактивна.', true); return true; }
     db.recordAnalyticsEventBestEffort('ticket.taken', id, actor, { owner: actor });
-  } else if (action === 'wait' && team.canManageTicket(actor, ticket.assigned_to)) {
+  } else if (action === 'wait' && team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)) {
     const changed = await ticketState.transitionTicketStateFrom(id, 'open', 'waiting_user', ticket.assigned_to ?? undefined, undefined, ticket.routing?.version);
     if (!changed) { await ctx.answerCbQuery('Состояние изменилось. Карточка обновлена.', true); await refreshStaffCard(id); return true; }
     db.recordAnalyticsEventBestEffort('ticket.waiting', id, actor);
-  } else if (action === 'resume' && team.canManageTicket(actor, ticket.assigned_to)) {
+  } else if (action === 'resume' && team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)) {
     const changed = await ticketState.transitionTicketStateFrom(id, 'waiting_user', 'open', ticket.assigned_to ?? undefined, undefined, ticket.routing?.version);
     if (!changed) { await ctx.answerCbQuery('Состояние изменилось. Карточка обновлена.', true); await refreshStaffCard(id); return true; }
     db.recordAnalyticsEventBestEffort('ticket.resumed', id, actor);
   } else if (action === 'closeask') {
-    if (!team.canManageTicket(actor, ticket.assigned_to) || ticket.status === 'closed') { await ctx.answerCbQuery('Нет прав или заявка уже закрыта.', true); return true; }
+    if (!team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id) || ticket.status === 'closed') { await ctx.answerCbQuery('Нет прав или заявка уже закрыта.', true); return true; }
     // Closing always goes through the required explanation: cause and performed work first.
     return await resolutionCase.startClose(ctx, ticket);
   } else if (action === 'share' || action === 'unshare') {
-    if (!ticket.assigned_to || !team.canManageTicket(actor, ticket.assigned_to)) {
+    if (!ticket.assigned_to || !team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)) {
       await ctx.answerCbQuery('Видимость меняет владелец заявки, руководитель или администратор.', true); return true;
     }
     if (ticket.routing && action === 'unshare') { await ctx.answerCbQuery('Общую заявку нужно взять в работу в личном чате.', true); return true; }
@@ -793,7 +794,10 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
     if (changed?.routing) await presentAfterWrite(ctx, () => routing.flushRoutingAudit(changed),
       'Изменение заявки сохранено. Аудит ожидает повторной доставки.');
     if (!changed) { await refreshStaffCard(id); await ctx.answerCbQuery('Владелец или видимость заявки изменились.', true); return true; }
-    db.recordAnalyticsEventBestEffort('ticket.visibility_changed', id, actor, { common: action === 'share', owner: ticket.assigned_to });
+    const teamId = changed.routing?.team_id;
+    db.recordAnalyticsEventBestEffort('ticket.visibility_changed', id, actor, {
+      common: !teamId && action === 'share', owner: ticket.assigned_to, ...(teamId ? { team_id: teamId } : {}),
+    });
   } else if (action === 'closecancel' || action === 'closehome') {
     if (!await db.clearPendingTicketAction(id, 'close', p[3], actor)) {
       await ctx.answerCbQuery('Подтверждение устарело.', true); return true;
@@ -809,13 +813,13 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
     if (canonicalBinding) await renderTicketOnClickedCard(ctx, await db.getTicketById(id, null) || ticket);
     await ctx.answerCbQuery('Закрытие требует причины и выполненных работ. Нажмите «🔒 Закрыть» на карточке.', true); return true;
   }
-  else if (action === 'reopen' && team.canPerformAction(actor, 'reply') && team.canManageTicket(actor, ticket.assigned_to)) {
+  else if (action === 'reopen' && team.canPerformAction(actor, 'reply') && team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)) {
     const changed = await ticketState.transitionTicketStateFrom(id, 'closed', 'open', ticket.assigned_to ?? undefined, undefined, ticket.routing?.version);
     if (!changed) { await refreshStaffCard(id); await ctx.answerCbQuery('Владелец или состояние изменились.', true); return true; }
     db.recordAnalyticsEventBestEffort('ticket.reopened', id, actor);
   }
   else if (action === 'transfer') {
-    if (!team.canManageTicket(actor, ticket.assigned_to)) { await ctx.answerCbQuery('Нет прав на передачу.', true); return true; }
+    if (!team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)) { await ctx.answerCbQuery('Нет прав на передачу.', true); return true; }
     const token = randomUUID().replace(/-/g,'').slice(0,12);
     await db.setPendingTicketAction(id, 'transfer', token, actor, new Date(Date.now()+PROMPT_MS));
     const pending = await db.getTicketById(id, null);
@@ -838,7 +842,7 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
     db.recordAnalyticsEventBestEffort('ticket.transferred', id, actor, { owner: p[3] });
   }
   else if (action === 'reply' || action === 'note') {
-    if (!team.canManageTicket(actor, ticket.assigned_to) || ticket.status === 'closed') { await ctx.answerCbQuery('Сначала возьмите активную заявку.', true); return true; }
+    if (!team.canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id) || ticket.status === 'closed') { await ctx.answerCbQuery('Сначала возьмите активную заявку.', true); return true; }
     const chatId = String(ctx.chat.id), threadId = privateStaff ? null : qmsg!.message_thread_id || null;
     if (typeof db.clearExpiredReplyComposes === 'function')
       await db.clearExpiredReplyComposes(actor, chatId, threadId);
@@ -905,7 +909,7 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
   }
   else { await ctx.answerCbQuery('Действие недоступно или нет прав.', true); return true; }
   await presentAfterWrite(ctx, async () => {
-    if (action === 'share') await publishCommonReturn(id); else await refreshStaffCard(id);
+    if (action === 'share' && !ticket.routing?.team_id) await publishCommonReturn(id); else await refreshStaffCard(id);
     // close/xfer/cancel arrive from transient panels: replace their now-spent buttons with navigation.
     if (!canonicalBinding && (privateStaff || visibility.isCommonTicket(ticket))) await answer(ctx, `${doneText[action] || 'Готово.'} № ${id}`, [[{ text: '⬅️ К заявке', callback_data: `tc:open:${id}` }, STAFF_HOME]]);
     if (action === 'take') {

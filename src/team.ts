@@ -1,5 +1,6 @@
 import { Context } from './interfaces';
 import cache from './cache';
+import { memberTeams } from './service-teams';
 import * as visibility from './ticket-visibility';
 import * as db from './db';
 import * as ownership from './ticket-ownership';
@@ -71,10 +72,10 @@ export function canPerformAction(
  * Agents may operate only on their own tickets; supervisors/admins may operate
  * on any ticket. Unowned tickets must be taken before an agent manages them.
  */
-export function canManageTicket(telegramId: string, assignedTo: string | null): boolean {
+export function canManageTicket(telegramId: string, assignedTo: string | null, teamId?: string): boolean {
     const role = getStaffRole(telegramId);
     if (role === 'admin' || role === 'supervisor') return true;
-    return role === 'agent' && assignedTo === telegramId;
+    return role === 'agent' && assignedTo === telegramId && (!teamId || memberTeams(telegramId).includes(teamId));
 }
 
 /**
@@ -130,7 +131,7 @@ export async function transferTicketCommand(
         await middleware.reply(ctx, 'Заявка не найдена.');
         return;
     }
-    if (!canManageTicket(actorId, current.assigned_to) || (ctx.chat?.type !== 'private' && !visibility.isCommonTicket(current))) {
+    if (!canManageTicket(actorId, current.assigned_to, current.routing?.team_id) || (ctx.chat?.type !== 'private' && !visibility.isCommonTicket(current))) {
         await middleware.reply(ctx, 'Передать заявку может её владелец, руководитель или администратор.');
         return;
     }
@@ -180,7 +181,7 @@ export async function waitingUserCommand(ctx: Context, ticketId: number): Promis
         await middleware.reply(ctx, 'Заявка не найдена.');
         return;
     }
-    if (!canManageTicket(actorId, current.assigned_to) || (ctx.chat?.type !== 'private' && !visibility.isCommonTicket(current))) {
+    if (!canManageTicket(actorId, current.assigned_to, current.routing?.team_id) || (ctx.chat?.type !== 'private' && !visibility.isCommonTicket(current))) {
         await middleware.reply(ctx, 'Сначала возьмите заявку или попросите руководителя изменить её состояние.');
         return;
     }
@@ -242,7 +243,7 @@ export async function unassignTicketCommand(ctx: Context, ticketId: number): Pro
     if (current?.routing) {
       const changed = await routing.routingCommand(ticketId, String(ctx.from.id), current.routing.version, 'common');
       if (changed) await routing.flushRoutingAudit(changed);
-      await middleware.reply(ctx, changed ? 'Заявка в общей очереди.' : 'Состояние или права изменились.'); return;
+      await middleware.reply(ctx, changed ? (changed.routing?.team_id ? 'Заявка в очереди команды.' : 'Заявка в общей очереди.') : 'Состояние или права изменились.'); return;
     }
     await db.unassignTicket(ticketId);
     await middleware.reply(ctx, cache.config.language.ticketUnassigned);
@@ -251,7 +252,7 @@ export async function unassignTicketCommand(ctx: Context, ticketId: number): Pro
 /** Resolve command authority afresh; a shared chat never manages personal work. */
 async function canEditTicketHere(ctx: Context, ticketId: number): Promise<boolean> {
     const ticket = await db.getTicketById(ticketId, null);
-    return Boolean(ticket && canManageTicket(String(ctx.from.id), ticket.assigned_to)
+    return Boolean(ticket && canManageTicket(String(ctx.from.id), ticket.assigned_to, ticket.routing?.team_id)
       && (ctx.chat?.type === 'private' || visibility.isCommonTicket(ticket)));
 }
 
@@ -313,7 +314,7 @@ export async function unmuteTicketCommand(ctx: Context, ticketId: number): Promi
 export async function addInternalNoteCommand(ctx: Context, ticketId: number, text: string, deliveryKey?: string): Promise<void> {
     const ticket = await db.getTicketById(ticketId, null);
     const actor = String(ctx.from.id);
-    if (!ticket || ticket.status === 'closed' || !canManageTicket(actor, ticket.assigned_to)
+    if (!ticket || ticket.status === 'closed' || !canManageTicket(actor, ticket.assigned_to, ticket.routing?.team_id)
       || (ctx.chat?.type !== 'private' && !visibility.isCommonTicket(ticket))) return;
     // No group echo: notes remain available through authorized ticket history.
     const created = await db.addInternalNote(ticketId, actor, text, deliveryKey);

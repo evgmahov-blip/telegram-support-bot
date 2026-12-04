@@ -200,7 +200,7 @@ const closeCommand = async (ctx: Context): Promise<void> => {
     await middleware.reply(ctx, 'Заявка уже закрыта.');
     return;
   }
-  if (!team.canManageTicket(actorId, ticket.assigned_to)) {
+  if (!team.canManageTicket(actorId, ticket.assigned_to, ticket.routing?.team_id)) {
     await middleware.reply(ctx, ticket.assigned_to
       ? 'Эта заявка назначена другому сотруднику.'
       : 'Сначала возьмите заявку командой /take.');
@@ -253,7 +253,7 @@ const banCommand = async (ctx: Context): Promise<void> => {
     return;
   }
   const { ticket, ticketIdStr } = resolved;
-  if (!team.canManageTicket(String(ctx.from.id), ticket.assigned_to)
+  if (!team.canManageTicket(String(ctx.from.id), ticket.assigned_to, ticket.routing?.team_id)
     || (ctx.chat.type !== 'private' && !visibility.isCommonTicket(ticket))) return;
   if (isManualTicket(ticket)) {
     await middleware.reply(ctx, 'Ручная заявка не связана с аккаунтом клиента; блокировать некого.');
@@ -284,7 +284,7 @@ const reopenCommand = async (ctx: Context): Promise<void> => {
     return;
   }
   const { ticket, ticketIdStr } = resolved;
-  if (!team.canManageTicket(String(ctx.from.id), ticket.assigned_to)
+  if (!team.canManageTicket(String(ctx.from.id), ticket.assigned_to, ticket.routing?.team_id)
     || (ctx.chat.type !== 'private' && !visibility.isCommonTicket(ticket))) return;
 
   const reopened = await ticketState.transitionTicketStateFrom(ticket.ticketId, 'closed', 'open', ticket.assigned_to ?? null, undefined, ticket.routing?.version);
@@ -316,7 +316,7 @@ const unbanCommand = async (ctx: Context): Promise<void> => {
     return;
   }
   const { ticket, ticketIdStr } = resolved;
-  if (!team.canManageTicket(String(ctx.from.id), ticket.assigned_to)
+  if (!team.canManageTicket(String(ctx.from.id), ticket.assigned_to, ticket.routing?.team_id)
     || (ctx.chat.type !== 'private' && !visibility.isCommonTicket(ticket))) return;
 
   await db.unbanUser(ticket.userid, ticket.messenger);

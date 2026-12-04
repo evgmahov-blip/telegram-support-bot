@@ -84,6 +84,10 @@ export async function serviceTeamCommand(ctx: Context, mode: 'team' | 'contact' 
   } catch (error) {
     log.error('Service team administration failed:', error);
     const reason = error instanceof Error ? error.message : '';
+    if (reason === 'team_settings_durability_unknown') {
+      await reply(ctx, 'Состав команд обновлён в работающем боте. Сохранность файла после перезапуска не подтверждена. Проверьте конфигурацию.');
+      return;
+    }
     const message = /^[А-ЯЁа-яё][А-ЯЁа-яёa-z_ .\/]+$/u.test(reason) ? reason : 'проверьте параметры и повторно откройте настройки';
     await reply(ctx, 'Изменение не подтверждено: ' + message, { parse_mode: undefined });
   }

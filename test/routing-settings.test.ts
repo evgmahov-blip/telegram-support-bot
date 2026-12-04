@@ -1,3 +1,4 @@
+import cache from '../src/cache';
 const allowed=new Set(['admin']);
 jest.mock('../src/team',()=>({canPerformAction:(actor:string,action:string)=>action==='manage_team'&&allowed.has(actor)}));
 import * as fs from 'fs/promises';
@@ -71,4 +72,22 @@ it('persists team assignments, rejects duplicate organization ownership and pres
   await expect(saveRoutingSetting('admin',saved.etag,'service_teams',[ops,{...ops,id:'other'}],file))
     .rejects.toThrow('organization_has_two_teams');
   expect((await readRoutingSettings('admin',file)).etag).toBe(saved.etag);
+});
+
+it('applies membership revocation on rename even if the directory sync fails', async () => {
+  const start = await readRoutingSettings('admin',file);
+  const old = [{ id:'ops', name:'Ops', members:['10','20'], organizations:[] }];
+  const saved = await saveRoutingSetting('admin',start.etag,'service_teams',old,file);
+  const next = [{ ...old[0], members:['20'] }];
+  const fsNative = require('fs/promises');
+  const original = fsNative.open;
+  const open = jest.spyOn(fsNative, 'open').mockImplementation(async (...args: any[]) => {
+    if (args[0] !== dir || args[1] !== 'r') return original(...args);
+    throw new Error('directory inaccessible');
+  });
+  try {
+    await expect(saveRoutingSetting('admin',saved.etag,'service_teams',next,file)).rejects.toThrow('team_settings_durability_unknown');
+    expect(cache.config.service_teams).toEqual(next);
+    expect((await readRoutingSettings('admin',file)).service_teams).toEqual(next);
+  } finally { open.mockRestore(); }
 });

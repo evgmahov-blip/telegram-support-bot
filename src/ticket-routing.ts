@@ -23,6 +23,19 @@ export function currentRoutingPolicy() {
   return validateRoutingPolicy({ acceptance_minutes: cache.config.routing?.acceptance_minutes ?? 10,
     reminder_before_minutes: cache.config.routing?.reminder_before_minutes ?? null, schedule });
 }
+export function supportsTeamRouting(messenger: string): boolean {
+  return cache.config.staffchat_type === Messenger.TELEGRAM
+    && (messenger === Messenger.TELEGRAM || messenger === Messenger.MANUAL);
+}
+
+function teamQueueRouting(queue: import('./service-teams').ServiceTeam, messenger: string, reason: string, now: Date): TicketRouting {
+  if (!supportsTeamRouting(messenger)) throw new Error('unsupported_team_transport');
+  if (!queue.members.some(activeEngineer)) throw new Error('service_team_without_engineers');
+  const routing = { ...commonRouting(reason, now), team_id: queue.id };
+  routing.audit[0].to = queue.id;
+  return routing;
+}
+
 function audit(r: TicketRouting, type: string, actor: string | null, reason: string, from: string | null, to: string | null, now: Date): TicketRouting {
   const event: RoutingAudit = { event_id: randomUUID(), type, at: now, actor, reason, from, to, version: r.version };
   return { ...r, audit: [...r.audit, event], audit_pending: true };
@@ -41,22 +54,23 @@ Promise<import('./routing-contract').RoutingPlan> {
     // A manually verified support contact only selects its internal queue. No canonical ticket OrgRef or web access is issued.
     const queue = organizationTeam(profile.service_org_ref);
     if (!queue) throw new Error('service_organization_without_team');
-    const routing = { ...commonRouting('verified_service_contact', now), team_id: queue.id };
-    routing.audit[0].to = queue.id;
-    return { routing };
+    return { routing: teamQueueRouting(queue, messenger, 'verified_service_contact', now) };
   }
   if (!profile || profile.organization !== declared || profile.organization_verification !== 'confirmed' || !profile.confirmed_org_ref) return common('organization_unconfirmed');
+  const queue = organizationTeam(profile.confirmed_org_ref);
+  const unavailable = (reason: string) => {
+    if (queue) throw new Error(reason);
+    return common(reason);
+  };
   const owner = organizationRoutingOwner();
-  if (!owner?.ticketPartitioningReady) return common('organization_owner_unavailable');
-  if (!validRoutingOrgRef(profile.confirmed_org_ref, owner.registeredInstance)) return common('organization_reference_invalid');
+  if (!owner?.ticketPartitioningReady) return unavailable('organization_owner_unavailable');
+  if (!validRoutingOrgRef(profile.confirmed_org_ref, owner.registeredInstance)) return unavailable('organization_reference_invalid');
   try {
     const org = await owner.getOrganization(profile.confirmed_org_ref);
     if (!org || !validRoutingOrgRef(org.org_ref, owner.registeredInstance) || org.org_ref.id !== profile.confirmed_org_ref.id
-      || org.status !== 'active' || !Number.isSafeInteger(org.owner_version) || org.owner_version < 1) return common('organization_unavailable');
-    const queue = organizationTeam(org.org_ref);
+      || org.status !== 'active' || !Number.isSafeInteger(org.owner_version) || org.owner_version < 1) return unavailable('organization_unavailable');
     if (queue) {
-      const routing = { ...commonRouting('organization_team', now), team_id: queue.id };
-      routing.audit[0].to = queue.id;
+      const routing = teamQueueRouting(queue, messenger, 'organization_team', now);
       return { routing, organization_ref: org.org_ref, organization_owner_version: org.owner_version, organization_binding_version: profile.org_binding_version };
     }
     const id = org.primary_engineer?.real_telegram_identity;
@@ -69,7 +83,10 @@ Promise<import('./routing-contract').RoutingPlan> {
       reminder_at: reminderAt, policy, transfers: 0, delivery: 'pending', reminder: reminderAt ? 'pending' : 'disabled', audit: [] },
     'ticket.routing_offered', null, 'confirmed_organization_responsible', null, id, now);
     return { routing, organization_ref: org.org_ref, organization_owner_version: org.owner_version, organization_binding_version: profile.org_binding_version };
-  } catch { return common('organization_or_schedule_unavailable'); }
+  } catch (error) {
+    if (queue) throw error;
+    return common('organization_or_schedule_unavailable');
+  }
 }
 /** Version, owner and active-state CAS. Audit outbox and transition commit in the same owner row. */
 async function cas(ticket: ISupportee, next: TicketRouting, assigned: string | null,
@@ -116,6 +133,7 @@ export async function routingCommand(ticketId: number, actor: string, expectedVe
 }
 export async function moveToTeam(ticket: ISupportee, actor: string, destination: string, now = new Date()): Promise<ISupportee | null> {
   const r = ticket.routing;
+  if (!supportsTeamRouting(ticket.messenger)) return null;
   const manager = team.canPerformAction(actor, 'assign');
   const recipient = r?.state === 'offered' ? r.offered_to : ticket.assigned_to;
   if (!activeEngineer(actor) || (!manager && (recipient !== actor || (r?.team_id && !memberTeams(actor).includes(r.team_id))))) return null;
