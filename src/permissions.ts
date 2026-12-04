@@ -69,6 +69,7 @@ async function checkRights(
  */
 async function checkPermissions(ctx: Context, next: () => any, config: Config) {
   const changingTeam = /^\/service_(team|org|contact)(?:@\w+)?(?:\s|$)/.test(ctx.message?.text || '')
+    || /^st:/.test(ctx.callbackQuery?.data || '')
     || /^cfg:(undo|restore):/.test(ctx.callbackQuery?.data || '') || /^sn:(apply|undoapply|join):/.test(ctx.callbackQuery?.data || '');
   return withStaffAccess(changingTeam ? 'write' : 'read', () => checkPermissionsLocked(ctx, next, config));
 }

@@ -1,3 +1,4 @@
+import { openServiceMenu } from './service-team-menu';
 import { memberTeams } from './service-teams';
 import cache from './cache';
 import { presentAfterWrite } from './write-presentation';
@@ -64,6 +65,11 @@ export async function handleAdminCallback(ctx: Context): Promise<boolean> {
     await ctx.answerCbQuery('Откройте настройки в личном чате с ботом.'); return true;
   }
   try {
+    if (p[1] === 'teams' || p[1] === 'teamcontacts') {
+      await ctx.answerCbQuery();
+      await openServiceMenu(ctx, p[1] === 'teams' ? 'teams' : 'contacts');
+      return true;
+    }
     const s = await readRoutingSettings(actor);
     if (p[1] === 'schedule-save' || p[1] === 'timezone-save' || p[1] === 'always-save') {
       if (p[p.length-1] !== s.etag) throw new Error('settings_stale');
@@ -126,9 +132,6 @@ export async function handleAdminCallback(ctx: Context): Promise<boolean> {
         : 'Напоминание: ' + (s.reminder_before_minutes === null ? 'выключено' : 'за ' + s.reminder_before_minutes + ' рабочих минут') + '.\nДругой интервал: /routing_reminder МИНУТЫ',
       [...presets.map(n => [{text:n === 'off'?'Выключить':String(n)+' мин',callback_data:'cfg:preview:' + field + ':' + n + ':' + s.etag}]),back]); return true;
     }
-    if (p[1] === 'teams') {
-      await ctx.answerCbQuery(); await screen(ctx, 'Команды поддержки: /service_team\nПроверка контакта организации: /service_contact', [back]); return true;
-    }
     if (p[1] === 'bindings') {
       const profiles = await db.ClientProfile.find({ organization_verification: { $ne:'confirmed' }, organization: { $ne:null } })
         .sort({ organization_updated_at:1 }).limit(20).lean();
@@ -143,7 +146,7 @@ export async function handleAdminCallback(ctx: Context): Promise<boolean> {
     [[{text:'Время принятия',callback_data:'cfg:timeout'},{text:'Напоминание',callback_data:'cfg:reminder'}],
       [{text:'Рабочее расписание',callback_data:'cfg:schedule'}],
       [{text:'👥 Инженеры',callback_data:'sn:list:0'}], [{text:'Команды поддержки',callback_data:'cfg:teams'}],
-      [{text:'Организации → ответственные / привязки',callback_data:'cfg:bindings'}],
+      [{text:'Контакты организаций',callback_data:'cfg:teamcontacts'}],
       ...(s.history.length && (s.history.at(-1)!.before!==null || s.history.at(-1)!.field==='reminder_before_minutes')
         ? [[{text:'Вернуть предыдущее значение',callback_data:'cfg:restore:'+s.history.at(-1)!.id+':'+s.etag}]] : []),back]); return true;
   } catch (err) {
