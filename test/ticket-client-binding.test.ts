@@ -11,8 +11,8 @@ const update = jest.fn();
 const answer = jest.fn();
 const refreshStaffCard = jest.fn();
 jest.mock('../src/db', () => ({
-  ClientProfile: { findById, find: listProfiles },
-  Supportee: { find, findOneAndUpdate: update },
+  ClientProfile: { findById, collection: { name: "profiles" } }, staffTicketFilter: jest.fn(),
+  Supportee: { aggregate: listProfiles, find, findOneAndUpdate: update },
   getTicketById,
 }));
 jest.mock('../src/team', () => ({
@@ -20,7 +20,7 @@ jest.mock('../src/team', () => ({
   canPerformAction: (_actor: string, action: string) => role && (action !== 'manage_team' || role === 'admin'),
   canManageTicket: (actor: string, owner: string) => role === 'admin' || actor === owner,
 }));
-jest.mock('../src/ticket-visibility', () => ({ canViewTicket: () => !!role && visible, sendToStaffPrivate: jest.fn().mockResolvedValue('88') }));
+jest.mock('../src/ticket-visibility', () => ({ listScope: () => 'visible', canViewTicket: () => !!role && visible, sendToStaffPrivate: jest.fn().mockResolvedValue('88') }));
 jest.mock('../src/ticket-ui', () => ({
   staffSurface: (ctx: any) => !!role && ctx.chat.id === -100,
   isStaffPrivate: (ctx: any) => !!role && ctx.chat.type === 'private' && ctx.chat.id === ctx.from.id,
@@ -34,8 +34,7 @@ const ctx = (privateChat = true): any => ({
 const confirm = () => ['cl', 'ok', '7', String(+ticket.updated_at), profileId];
 beforeEach(() => {
   jest.clearAllMocks(); role = 'agent'; visible = true;
-  const query: any = { sort: () => query, skip: () => query, limit: () => Promise.resolve([profile]) };
-  listProfiles.mockReturnValue(query);
+  listProfiles.mockResolvedValue([{ id: profileId }]);
   findById.mockResolvedValue(profile); find.mockResolvedValue([ticket]);
   getTicketById.mockResolvedValue({ ...ticket }); update.mockResolvedValue({ ...ticket, linked_client_id: profileId });
 });

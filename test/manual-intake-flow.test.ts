@@ -69,7 +69,7 @@ async function preview(skip = false) {
   const t = await start(); await handleTextInput(msg('Вася <АО>', 10));
   await handleTextInput(msg('Ошибка 500\nс утра', 11));
   if (skip) await handleDraftCallback(cb(), ['mi','skip',t,String(current(t).version)]);
-  else await handleTextInput(msg('+7 900', 12));
+  else await handleTextInput(msg('+7 900 000 00 01', 12));
   return t;
 }
 
@@ -77,7 +77,7 @@ beforeEach(() => { jest.clearAllMocks(); drafts.clear(); tickets.clear(); cache.
 
 it('walks through ordinary text without Reply, escapes preview, and creates only on explicit confirm', async () => {
   const t = await preview();
-  expect(current(t)).toMatchObject({ client: 'Вася <АО>', description: 'Ошибка 500\nс утра', contact: '+7 900', status: 'preview' });
+  expect(current(t)).toMatchObject({ client: 'Вася <АО>', description: 'Ошибка 500\nс утра', contact: '+7 900 000 00 01', status: 'preview' });
   expect(answer.mock.calls.at(-1)[1]).toContain('Вася &lt;АО>');
   expect(callbacks()).toEqual(expect.arrayContaining([`mi:ok:${t}:${current(t).version}`, `mi:edit:${t}:${current(t).version}`]));
   expect(fakeDb.createManualTicket).not.toHaveBeenCalled();
@@ -89,7 +89,7 @@ it('supports optional contact, back preserving values, and field edit returning 
   const t = await preview(true); expect(current(t).contact).toBeNull();
   await handleDraftCallback(cb(), ['mi','b',t,String(current(t).version)]);
   expect(current(t)).toMatchObject({ step: 'contact', client: 'Вася <АО>', description: 'Ошибка 500\nс утра' });
-  await handleTextInput(msg('mail@example.test', 20));
+  await handleTextInput(msg('+7 921 555 00 01', 20));
   await handleDraftCallback(cb(), ['mi','edit',t,String(current(t).version)]);
   await handleDraftCallback(cb(), ['mi','f',t,String(current(t).version),'client']);
   await handleTextInput(msg('АРСО', 21));
@@ -220,15 +220,15 @@ it('ignores a delayed duplicate after another field has already advanced', async
   const version = current(t).version;
   await handleTextInput(msg('Клиент', 100));
   expect(current(t)).toMatchObject({ status: 'input', step: 'contact', contact: null, version });
-  await handleTextInput(msg('Контакт', 102));
-  expect(current(t)).toMatchObject({ status: 'preview', contact: 'Контакт' });
+  await handleTextInput(msg('8125551212', 102));
+  expect(current(t)).toMatchObject({ status: 'preview', contact: '8125551212' });
 });
 it('makes the preview confirmable in the same atomic input transition', async () => {
   const t = await start();
   await handleTextInput(msg('Клиент', 100));
   await handleTextInput(msg('Описание', 101));
   const transitions = fakeDb.transitionManualDraft.mock.calls.length;
-  await handleTextInput(msg('Контакт', 102));
+  await handleTextInput(msg('8125551212', 102));
   expect(fakeDb.transitionManualDraft).toHaveBeenCalledTimes(transitions);
   expect(current(t).confirm_nonce).toBe(String(current(t).version));
 });
@@ -295,4 +295,20 @@ it('moves group client selection into the same engineer private draft and invali
   expect(current(t).step).toBe('client');
   await handleDraftCallback(privateCb(), ['mi','none',t,'2']);
   expect(current(t).step).toBe('description');
+});
+
+it('stays on contact for a malformed phone, preserving the description', async () => {
+  const t = await start();
+  await handleTextInput(msg('Лира', 100));await handleTextInput(msg('Задача',101));
+  await handleTextInput(msg('123',102));
+  expect(current(t)).toMatchObject({ step:'contact',contact:null,description:'Задача' });
+  expect(reply.mock.calls.at(-1)[1]).toContain('телефон');
+});
+
+it('restores a usable group draft when the private client panel is undeliverable', async () => {
+  const t=await start();
+  jest.requireMock('../src/ticket-visibility').sendToStaffPrivate.mockResolvedValueOnce(null);
+  await handleDraftCallback(cb(),['mi','clients',t,'1','0']);
+  expect(current(t)).toMatchObject({ chat_id:'-100',thread_id:7,version:3,step:'client' });
+  expect(callbacks()).toContain('mi:none:'+t+':3');
 });

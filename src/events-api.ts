@@ -88,6 +88,7 @@ export function startEventsApi(): any {
     res.status(200).json({ events, next_since: nextSince, has_more: hasMore });
   });
 
+  if (process.env.SUPPORT_BOARD_ORIGIN) require('./board-api').mountBoard(app);
   mountOrganizationRuntime(app, config.organization_private_runtime_module, db.Supportee);
 
   const port = Number(config.api_port || 8081);

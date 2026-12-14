@@ -134,6 +134,15 @@ describe('required closure explanation (close mode)', () => {
   beforeEach(() => { jest.clearAllMocks(); db.getTicketById.mockResolvedValue(open); team.canPerformAction.mockReturnValue(true);
     team.canManageTicket.mockReturnValue(true); send.mockResolvedValue('5'); });
 
+  it('accepts a single explicit summary, still requiring confirmation', async () => {
+    db.findResolutionIntent.mockResolvedValue(closeIntent);
+    db.consumeResolutionInput.mockResolvedValue({...ready, cause:'Не указана', actions:'Сменил кабель'});
+    await flow.handleTextInput(ctx('', 'Итог: Сменил кабель'));
+    expect(db.consumeResolutionInput).toHaveBeenCalledWith('tok','42','-100',9,3,'cause',901,'Не указана',null,expect.any(Date),'Сменил кабель');
+    expect(answer.mock.calls.at(-1)[1]).toContain('Сменил кабель');
+    expect(closeLifecycle).not.toHaveBeenCalled();
+  });
+
   it('starts a common ticket closure in place with the explicit «unknown cause» choice', async () => {
     const common = { ...open, assigned_to: null };
     db.getTicketById.mockResolvedValue(common);

@@ -1,4 +1,5 @@
 import cache from './cache';
+import { quickWork, summary, validContact, WorkError, Intake } from './engineer-work';
 import * as db from './db';
 import * as team from './team';
 import * as middleware from './middleware';
@@ -53,8 +54,12 @@ const stepLimit: Record<Step, number> = { client: LIMITS.client, description: LI
 
 async function showStep(ctx: Context, d: any) {
   const step = d.step as Step;
+  if (d.quick && step === 'description') {
+    await ticketUi.answer(ctx, '<b>Быстрая заявка</b>\nНапишите одним сообщением, например:\n\nЛира — не печатал принтер\nПерезапустил службу, тестовая страница вышла\n\nКлиент необязателен. Во второй строке — результат или что осталось сделать.', nav(d, false));
+    return;
+  }
   const hint = step === 'client' ? 'Выберите существующий профиль или «Без клиента». Можно отправить краткое имя как справку; текст сам по себе не устанавливает связь.' : step === 'description'
-    ? 'Отправьте обычный текст; можно несколько строк.' : 'Телефон, email или другой способ связи. Это поле необязательно.';
+    ? 'Отправьте обычный текст; можно несколько строк.' : 'Укажите телефон для звонка, email для почты. Для других источников также подойдёт @username. Можно пропустить.';
   const rows = nav(d);
   if (step === 'client') rows.unshift([
     { text: 'Выбрать клиента', callback_data: `mi:clients:${d.token}:${d.version}:0` },
@@ -72,15 +77,31 @@ async function showSource(ctx: Context, d: any) {
 }
 
 async function showPreview(ctx: Context, d: any) {
+  if (d.quick) {
+    const fields = summary(d.description);
+    const key = d.token + ':' + d.version;
+    const people = [...cache.staffMembers.values()].filter(m => m.telegram_id !== d.actor_id &&
+      team.canPerformAction(m.telegram_id,'take'));
+    await ticketUi.answer(ctx, '<b>Быстрая заявка</b>\n' + ticketUi.e(d.client || fields.client || 'Без клиента') +
+      '\n' + ticketUi.e(fields.problem) + '\n\n<b>Результат при закрытии</b>\n' + ticketUi.e(fields.actions) +
+      '\nПричина и проверка отдельно не указаны. Клиенту ничего не отправится.', [
+      [{ text: '✅ Сразу закрыть', callback_data: 'mi:done:' + key }, { text: '🔵 Взять себе', callback_data: 'mi:mine:' + key }],
+      ...people.slice(0, 12).map(m => [{ text: 'Передать · ' + staffDisplayName(m.telegram_id).slice(0,40),
+        callback_data: 'mi:give:' + key + ':' + m.telegram_id }]),
+      [{ text: 'Клиент', callback_data: 'mi:f:' + key + ':client' }, { text: 'Изменить текст', callback_data: 'mi:f:' + key + ':description' }],
+      ...nav(d, false),
+    ]);
+    return;
+  }
   const source = MANUAL_SOURCE_LABELS[d.source as db.ManualSource] || 'Другое';
   await ticketUi.answer(ctx, `<b>Проверьте ручную заявку</b>\nСвязь с профилем: ${ticketUi.e(d.linked_client_id || 'без клиента')}\nИсточник: ${ticketUi.e(source)}\nКто обратился: ${ticketUi.e(d.client)}\nКонтакт: ${ticketUi.e(d.contact || '—')}\n\n<b>Что случилось</b>\n${ticketUi.e(d.description)}\n\nЗаявка появится в разделе «Новые». Клиенту ничего не отправляется.`, [
     [{ text: '✅ Создать', callback_data: `mi:ok:${d.token}:${d.version}` }, { text: '✏️ Изменить', callback_data: `mi:edit:${d.token}:${d.version}` }], ...nav(d),
   ]);
 }
 
-export async function startDraft(ctx: Context): Promise<boolean> {
+export async function startDraft(ctx: Context, quick = false): Promise<boolean> {
   const actor = ctx.from.id.toString();
-  if (!allowedSurface(ctx) || !canCreate(actor)) { await ctx.answerCbQuery('Нет прав на создание заявок.', true); return true; }
+  if (!allowedSurface(ctx) || !canCreate(actor) || (quick && !ticketUi.isStaffPrivate(ctx))) { await ctx.answerCbQuery('Нет прав на создание заявок.', true); return true; }
   const thread = threadOf(ctx);
   if (typeof db.clearExpiredReplyComposes === 'function')
     await db.clearExpiredReplyComposes(actor, String(ctx.chat.id), thread);
@@ -100,7 +121,12 @@ export async function startDraft(ctx: Context): Promise<boolean> {
     return true;
   }
   const d = await db.startManualDraft(token(8), actor, String(ctx.chat.id), thread, expires());
-  await showSource(ctx, d);
+  if (quick) {
+    const started = await db.transitionManualDraft(d.token, actor, d.version, { status: 'source' },
+      { quick: true, source: 'other', status: 'input', step: 'description', edit_return: true }, expires());
+    if (started) await showStep(ctx, started);
+    else { await ctx.answerCbQuery('Черновик изменился.', true); return true; }
+  } else await showSource(ctx, d);
   await ctx.answerCbQuery(); return true;
 }
 
@@ -121,6 +147,42 @@ export async function handleDraftCallback(ctx: Context, p: string[]): Promise<bo
     const cancelled = d.version === version && await db.cancelManualDraft(t, actor, version);
     if (!cancelled) await ctx.answerCbQuery('Кнопка устарела.', true); else { await ticketUi.answer(ctx, 'Создание ручной заявки отменено.', [[ticketUi.STAFF_HOME]]); await ctx.answerCbQuery('Отменено.'); }
     return true;
+  }
+  if (d.quick) {
+    if (!ticketUi.isStaffPrivate(ctx) || version !== d.version || !['mine','give','done','f','clients','none','pick','selected','b'].includes(action)) {
+      await ctx.answerCbQuery('Кнопка устарела.', true); return true;
+    }
+    if (['mine','give','done'].includes(action)) {
+      if (!d.description || (action === 'give' && (!p[4] || p[4] === actor || !team.canPerformAction(p[4], 'take'))) ||
+          (action === 'done' && summary(d.description).actions.length > 2000) ||
+          (d.linked_client_id && !await ticketClient.accessibleClient(actor, d.linked_client_id))) {
+        await ctx.answerCbQuery('Проверьте клиента, исполнителя и длину результата (до 2000 символов).', true); return true;
+      }
+      const choice = action === 'give' ? action + ':' + p[4] : action;
+      const claimed = await db.claimManualDraftConfirm(t, actor, String(version), choice);
+      if (!claimed?.description) { await ctx.answerCbQuery('Выбор уже обработан или устарел.', true); return true; }
+      try {
+        const result = await quickWork(actor, 'quick:' + t, { mode: action as Intake['mode'], target: action === 'give' ? p[4] : undefined, text: claimed.description,
+          clientId: claimed.linked_client_id || undefined, contact: claimed.contact || undefined, client: claimed.client || undefined });
+        await db.completeManualDraft(t, result.id);
+        await ticketUi.answer(ctx, '<b>№ ' + result.id + '</b> · ' + ticketUi.e(result.message), [
+          [{ text: '⚡ Ещё заявка', callback_data: 'tm:quick:0' }, ...(action === 'give' ? [] : [{ text: 'К заявке', callback_data: 'tc:open:' + result.id }])],
+          [ticketUi.STAFF_HOME],
+        ]);
+        await ctx.answerCbQuery();
+      } catch (err) {
+        await ctx.answerCbQuery(err instanceof WorkError ? err.message : 'Проверьте «Мои заявки». Повторите ту же кнопку, если записи нет.', true);
+      }
+      return true;
+    }
+    if (action === 'b') {
+      if (d.status === 'input' && d.description) {
+        const back = await db.transitionManualDraft(t, actor, version, { status:'input' },
+          { status:'preview', step:null, edit_return:false, confirm_nonce:String(version+1) }, expires());
+        if (back) await showPreview(ctx, back);
+      }
+      await ctx.answerCbQuery(); return true;
+    }
   }
   if (action === 'ok') {
     if (d.status === 'created' && d.ticketId) { await ctx.answerCbQuery(`Заявка уже создана: #T${pad(d.ticketId)}.`, true); return true; }
@@ -150,11 +212,17 @@ export async function handleDraftCallback(ctx: Context, p: string[]): Promise<bo
       const sent = moved && await visibility.sendToStaffPrivate(actor, 'Продолжить выбор клиента для ручной заявки. Список доступен только в личном чате.', {
         reply_markup: { inline_keyboard: [[{ text: 'Выбрать клиента', callback_data: `mi:clients:${t}:${moved.version}:0` }, ticketUi.STAFF_HOME]] },
       });
+      if (moved && !sent) {
+        const restored = await db.transitionManualDraft(t, actor, moved.version, { status:'input', step:'client' },
+          { chat_id:String(ctx.chat.id), thread_id:threadOf(ctx) }, expires());
+        if (restored) await showStep(ctx,restored);
+      }
       await ctx.answerCbQuery(sent ? 'Продолжите в личном чате с ботом.' : visibility.PRIVATE_UNAVAILABLE, true); return true;
     }
     if (action === 'clients') {
       await ticketClient.showClients(ctx, actor, Number(p[4]), (id) => `mi:pick:${t}:${version}:${id}`,
-        (page) => `mi:clients:${t}:${version}:${page}`);
+        (page) => 'mi:clients:' + t + ':' + version + ':' + page,
+        [[{ text: 'Без клиента', callback_data: 'mi:none:' + t + ':' + version }]]);
       await ctx.answerCbQuery(); return true;
     }
     const profile = await ticketClient.accessibleClient(actor, p[4]);
@@ -200,6 +268,12 @@ export async function handleTextInput(ctx: Context): Promise<boolean> {
   const step = d.step as Step; const value = clean(text, step === 'description');
   if (!value) { await middleware.reply(ctx, `Поле «${stepTitle[step]}» не может быть пустым.`, { message_thread_id: thread ?? undefined }); return true; }
   if (value.length > stepLimit[step]) { await middleware.reply(ctx, `Поле «${stepTitle[step]}» длиннее ${stepLimit[step]} символов. Значение не изменено; отправьте короче.`, { message_thread_id: thread ?? undefined }); return true; }
+  if (step === 'contact' && !validContact(value, d.source || 'other')) {
+    await middleware.reply(ctx, d.source === 'phone' ? 'Проверьте телефон (7–15 цифр) или нажмите «Пропустить».'
+      : d.source === 'email' ? 'Проверьте адрес почты или нажмите «Пропустить».'
+      : 'Введите телефон, email или @username либо нажмите «Пропустить».', { message_thread_id: thread ?? undefined });
+    return true;
+  }
   const next = d.edit_return ? null : d.client_after_contact
     ? (step === 'description' ? 'contact' : step === 'contact' ? 'client' : null)
     : step === 'client' ? 'description' : step === 'description' ? 'contact' : null;

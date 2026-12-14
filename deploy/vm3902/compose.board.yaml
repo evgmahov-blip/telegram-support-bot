@@ -1,0 +1,5 @@
+# Optional overlay. No new published ports. The bot's API must already be configured.
+services:
+  supportbot:
+    environment:
+      SUPPORT_BOARD_ORIGIN: ${SUPPORT_BOARD_ORIGIN:?set the dedicated HTTPS origin without a trailing slash}
