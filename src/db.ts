@@ -74,6 +74,7 @@ export interface ISupportee extends mongoose.Document {
   external_contact: string | null;
   created_by: string | null;
   manual_request_key: string | null;
+  intake_digest?: string;
   // Organization name as declared by the client when this ticket was created.
   // Identification metadata only: never verified membership, OrgRef or permission.
   declared_organization: string | null;
@@ -151,6 +152,7 @@ export const SupporteeSchema = new mongoose.Schema<ISupportee>({
   external_contact: { type: String, default: null },
   created_by: { type: String, default: null },
   manual_request_key: { type: String, required: false },
+  intake_digest: String,
   declared_organization: { type: String, default: null },
   common_visible: { type: Boolean, default: false },
   common_visible_since: { type: Date, default: null },
@@ -371,6 +373,8 @@ export interface IManualIntakeDraft extends mongoose.Document {
   description: string | null;
   ticketId: number | null;
   last_consumed_message_id: number | null;
+  quick?: boolean;
+  quick_choice?: string;
   client_after_contact?: boolean;
   edit_return: boolean;
   expires_at: Date;
@@ -394,6 +398,7 @@ const ManualIntakeDraftSchema = new mongoose.Schema<IManualIntakeDraft>({
   description: { type: String, default: null },
   ticketId: { type: Number, default: null },
   last_consumed_message_id: { type: Number, default: null },
+  quick: Boolean, quick_choice: String,
   client_after_contact: { type: Boolean, default: false },
   edit_return: { type: Boolean, default: false },
   expires_at: { type: Date, required: true },
@@ -1154,12 +1159,12 @@ export async function submitManualDraftForm(token: string, actorId: string, prom
  * completion) stays claimable by the same actor/nonce so the retry finishes
  * the same ticket instead of losing the confirmed request.
  */
-export async function claimManualDraftConfirm(token: string, actorId: string, nonce: string) {
+export async function claimManualDraftConfirm(token: string, actorId: string, nonce: string, choice?: string) {
   return await ManualIntakeDraft.findOneAndUpdate(
-    { token, actor_id: actorId, confirm_nonce: nonce, $or: [
-      { status: 'preview', expires_at: { $gt: new Date() } }, { status: 'creating' },
+    { token, actor_id: actorId, confirm_nonce: nonce, ...(choice ? { quick: true } : { quick: { $ne: true } }), $or: [
+      { status: 'preview', expires_at: { $gt: new Date() } }, ...(choice ? [{ status: 'creating', quick_choice: choice }] : [{ status: 'creating' }]),
     ] },
-    { $set: { status: 'creating' } },
+    { $set: { status: 'creating', ...(choice ? { quick_choice: choice } : {}) } },
     { new: true },
   ) as IManualIntakeDraft | null;
 }
@@ -1181,6 +1186,7 @@ export async function cancelManualDraft(token: string, actorId: string, version?
  */
 export async function createManualTicket(requestKey: string, input: {
   source: ManualSource; client: string; contact: string | null; description: string; createdBy: string; linkedClientId?: string | null;
+  initialOwner?: string; digest?: string;
 }): Promise<{ ticket: ISupportee; created: boolean }> {
   let ticket = await Supportee.findOne({ manual_request_key: requestKey }) as ISupportee | null;
   let created = false;
@@ -1190,6 +1196,8 @@ export async function createManualTicket(requestKey: string, input: {
     try {
       ticket = await Supportee.create({
         ticketId, userid: `${MANUAL_USER_PREFIX}${randomUUID()}`, messenger: Messenger.MANUAL, status: 'open',
+        ...(input.initialOwner ? { assigned_to: input.initialOwner, common_visible: false } : {}),
+        ...(input.digest ? { intake_digest: input.digest } : {}),
         linked_client_id: input.linkedClientId ?? null,
         client_link_audit: input.linkedClientId ? [{ actor: input.createdBy, at: new Date(), from: null, to: input.linkedClientId }] : [],
         category: null, name: input.client, manual_source: input.source, external_client: input.client,
@@ -1203,6 +1211,7 @@ export async function createManualTicket(requestKey: string, input: {
       raced = true;
     }
   }
+  if (input.digest && ticket.intake_digest !== input.digest) throw new Error('intake_conflict');
   // The concurrent winner records the creation audit; a crash-retry repairs a missing one.
   if (created || (!raced && !await AnalyticsEvent.exists({ ticketId: ticket.ticketId, type: 'ticket.created' }))) {
     await recordAnalyticsEvent('ticket.created', ticket.ticketId, input.createdBy, { source: 'manual', manual_source: input.source });
@@ -1764,6 +1773,10 @@ export async function addInternalNote(
   }
 }
 
+export async function latestStaffNote(ticketId: number) {
+  return InternalNote.findOne({ ticketId }).sort({ timestamp: -1, _id: -1 }).lean<IInternalNote | null>();
+}
+
 export async function getInternalNotes(
   ticketId: number,
 ): Promise<IInternalNote[]> {
@@ -2023,12 +2036,13 @@ export async function transitionResolutionIntent(token: string, actorId: string,
 }
 
 export async function consumeResolutionInput(token: string, actorId: string, chatId: string, threadId: number | null,
-  version: number, step: Exclude<ResolutionStep, null>, messageId: number, value: string, nextStep: ResolutionStep, expiresAt: Date) {
+  version: number, step: Exclude<ResolutionStep, null>, messageId: number, value: string, nextStep: ResolutionStep, expiresAt: Date,
+  quickActions?: string) {
   return ResolutionIntent.findOneAndUpdate(
     { token, actor_id: actorId, chat_id: chatId, thread_id: threadId, version, status: 'input', step,
       expires_at: { $gt: new Date() }, $or: [{ last_consumed_message_id: null },
         { last_consumed_message_id: { $exists: false } }, { last_consumed_message_id: { $lt: messageId } }] },
-    { $set: { [step]: value, step: nextStep, status: nextStep ? 'input' : 'preview', edit_return: false,
+    { $set: { [step]: value, ...(quickActions ? { actions:quickActions, check:'' } : {}), step: nextStep, status: nextStep ? 'input' : 'preview', edit_return: false,
       last_consumed_message_id: messageId, expires_at: expiresAt }, $inc: { version: 1 } }, { new: true },
   ) as Promise<IResolutionIntent | null>;
 }
@@ -2055,7 +2069,7 @@ export async function abandonClaimedResolution(token: string, actorId: string, v
  * A closure intent stays `saving` until the ticket really closes (completeResolutionIntent), so a crash
  * between the two writes is retried by the same confirmation instead of closing without its explanation.
  */
-export async function saveClaimedResolution(intent: IResolutionIntent) {
+export async function saveClaimedResolution(intent: Pick<IResolutionIntent, 'mode'|'ticketId'|'token'|'actor_id'|'base_version'|'cause'|'actions'|'check'>) {
   const closure = intent.mode === 'close';
   const replay = await TicketResolution.findOne({ ticketId: intent.ticketId, 'versions.intent_token': intent.token });
   if (replay) return replay as ITicketResolution;

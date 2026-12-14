@@ -132,7 +132,7 @@ describe('manual ticket persistence', () => {
   it('binds confirmation to actor and nonce, allowing only a crash-retry past expiry', async () => {
     await db.claimManualDraftConfirm('tok1', '42', 'n1');
     const [filter, update] = mockDrafts.findOneAndUpdate.mock.calls[0];
-    expect(filter).toEqual({ token: 'tok1', actor_id: '42', confirm_nonce: 'n1', $or: [
+    expect(filter).toEqual({ token: 'tok1', actor_id: '42', confirm_nonce: 'n1', quick: { $ne: true }, $or: [
       { status: 'preview', expires_at: { $gt: expect.any(Date) } }, { status: 'creating' }] });
     expect(update).toEqual({ $set: { status: 'creating' } });
   });
@@ -176,4 +176,13 @@ it('writes the preview nonce atomically with final input and its incremented ver
   const [, update] = mockDrafts.findOneAndUpdate.mock.calls.at(-1);
   expect(update.$set).toEqual(expect.objectContaining({ status: 'preview', step: null, contact: 'mail', confirm_nonce: '9' }));
   expect(update.$inc).toEqual({ version: 1 });
+});
+
+it('locks a quick confirmation to the first chosen action even on retries',async()=>{
+  mockDrafts.findOneAndUpdate.mockClear();
+  await db.claimManualDraftConfirm('d','42','2','give:43');
+  const [filter,update]=mockDrafts.findOneAndUpdate.mock.calls[0];
+  expect(filter).toMatchObject({quick:true,actor_id:'42',confirm_nonce:'2'});
+  expect(filter.$or[1]).toEqual({status:'creating',quick_choice:'give:43'});
+  expect(update.$set).toEqual({status:'creating',quick_choice:'give:43'});
 });

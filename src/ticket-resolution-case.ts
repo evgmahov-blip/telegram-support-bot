@@ -70,7 +70,7 @@ function stepText(intent: any): string {
     return `<b>Запись решения · заявка № ${intent.ticketId}</b>\nШаг: ${ui.e(titles[step])}\n\nОтправьте обычный текст в этой теме. Лимит: ${limits[step]} символов.`;
   }
   const n = step === 'cause' ? 1 : step === 'actions' ? 2 : 3;
-  const hint = step === 'cause' ? '\nЕсли причина неизвестна, нажмите «Причина не установлена» — так и будет записано.'
+  const hint = step === 'cause' ? '\nБыстрое закрытие без указания причины — отправьте «Итог: что сделали» одним сообщением.\nЕсли причина неизвестна, нажмите «Причина не установлена» — так и будет записано.'
     : step === 'check' ? '\nНеобязательно: можно пропустить.' : '';
   return `<b>Закрытие заявки № ${intent.ticketId}</b>\nШаг ${n} из 3: ${ui.e(titles[step])}${hint}\n\nОтправьте обычный текст в этом чате. Лимит: ${limits[step]} символов.`;
 }
@@ -299,6 +299,17 @@ export async function handleTextInput(ctx: Context): Promise<boolean> {
   }
   if (await otherInputActive(actor, chat, thread)) { await middleware.reply(ctx, 'Текст не использован: одновременно активен другой ввод. Отмените один из вводов.'); return true; }
   const step = intent.step as Step, value = clean(text);
+  if (isClose(intent) && step === 'cause' && !intent.edit_return && /^итог\s*:/i.test(value)) {
+    const actions = value.replace(/^итог\s*:/i,'').trim();
+    if (!actions || actions.length > limits.actions) {
+      await middleware.reply(ctx, 'После «Итог:» укажите выполненную работу, до 2000 символов.'); return true;
+    }
+    const preview = await db.consumeResolutionInput(intent.token, actor, chat, thread, intent.version, step,
+      ctx.message.message_id, 'Не указана', null, expires(), actions);
+    if (preview) await showPreview(ctx,preview);
+    else await middleware.reply(ctx,'Ввод устарел. Откройте актуальную карточку.');
+    return true;
+  }
   if (!value || value.length > limits[step]) { await middleware.reply(ctx, `Поле «${titles[step]}» должно содержать от 1 до ${limits[step]} символов без управляющих символов.`); return true; }
   const next = intent.edit_return ? null : step === 'cause' ? 'actions' : step === 'actions' ? 'check' : null;
   const saved = await db.consumeResolutionInput(intent.token, actor, chat, thread, intent.version, step, ctx.message.message_id, value, next, expires());

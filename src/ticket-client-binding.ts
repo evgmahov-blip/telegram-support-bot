@@ -15,14 +15,30 @@ export async function accessibleClient(actor: string, id: string): Promise<db.IC
   return tickets.some(t => visibility.canViewTicket(actor, t)) && team.getStaffRole(actor) ? profile : null;
 }
 
+/** Page distinct visible clients, not the global directory. Recheck access after the join. */
+export async function clientChoices(actor: string, page: number, query = '') {
+  if (!team.getStaffRole(actor) || !Number.isSafeInteger(page) || page < 0 || page > 100000) return [];
+  const scope = visibility.listScope(actor, false);
+  const search = query.trim().slice(0, 80).replace(/[.*+?^{}()|[\]\\]/g, '\\$&');
+  const candidates = await db.Supportee.aggregate([
+    { $match: { $or: [db.staffTicketFilter('active', actor, scope), db.staffTicketFilter('closed', actor, scope)] } },
+    { $group: { _id: { userid: '$userid', messenger: '$messenger' }, recent: { $max: '$updated_at' } } },
+    { $lookup: { from: db.ClientProfile.collection.name, localField: '_id.userid', foreignField: 'userid', as: 'p' } },
+    { $unwind: '$p' }, { $match: { $expr: { $eq: ['$p.messenger','$_id.messenger'] },
+      ...(search ? { 'p.organization': { $regex: search, $options: 'i' } } : {}) } },
+    { $sort: { recent: -1, 'p._id': 1 } }, { $skip: page * 6 }, { $limit: 7 }, { $project: { id: '$p._id' } },
+  ]);
+  const checked = await Promise.all(candidates.map(x => accessibleClient(actor, String(x.id))));
+  return checked.filter((p): p is db.IClientProfile => !!p);
+}
+
 export async function showClients(ctx: Context, actor: string, page: number,
-  select: (id: string) => string, navigate: (page: number) => string) {
+  select: (id: string) => string, navigate: (page: number) => string, extra: ui.Button[][] = []) {
   if (!ui.isStaffPrivate(ctx) || !Number.isSafeInteger(page) || page < 0 || page > 100000) return;
-  // Page before rendering, and recheck every row; never expose inaccessible profile fields.
-  const profiles = await db.ClientProfile.find({}).sort({ _id: 1 }).skip(page * 6).limit(7);
+  const profiles = await clientChoices(actor, page);
   const rows: ui.Button[][] = [];
   for (const profile of profiles.slice(0, 6)) {
-    if (await accessibleClient(actor, String(profile._id))) rows.push([{
+    rows.push([{
       text: String(profile.organization || 'Клиент').slice(0, 70) + ' · ' + profile.messenger + ':' + profile.userid,
       callback_data: select(String(profile._id)),
     }]);
@@ -31,9 +47,10 @@ export async function showClients(ctx: Context, actor: string, page: number,
     ...(page ? [{ text: '◀️', callback_data: navigate(page - 1) }] : []),
     ...(profiles.length > 6 ? [{ text: '▶️', callback_data: navigate(page + 1) }] : []),
   ]);
-  rows.push([ui.STAFF_HOME]);
+  rows.push(...extra, [ui.STAFF_HOME]);
   if (!team.getStaffRole(actor)) return;
-  await ui.answer(ctx, 'Выберите доступный профиль клиента. Совпадение имени или контакта не устанавливает связь.\nПустая страница: перейдите дальше.', rows.filter(r => r.length));
+  await ui.answer(ctx, profiles.length ? 'Выберите клиента из доступных заявок.'
+    : 'Нет доступных профилей. Привязка клиента необязательна.', rows.filter(r => r.length));
 }
 
 function canBind(actor: string, t: db.ISupportee) {

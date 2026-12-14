@@ -2,6 +2,7 @@ import { developmentCallback } from './development-dialog';
 import { leaveServiceMenu, serviceMenuCallback } from './service-team-menu';
 import { serviceTeams, memberTeams } from './service-teams';
 import cache from './cache';
+import { boardLink, boardOrigin } from './board-access';
 import { presentAfterWrite } from './write-presentation';
 import * as db from './db';
 import * as team from './team';
@@ -194,7 +195,10 @@ export async function cardText(ticket: ISupportee, viewerId?: string, publicCard
   // External client data is rendered on the staff card only; clients never see manual tickets.
   const manual = isManualTicket(ticket);
   const client = manual ? (ticket.external_client || ticket.name || 'Не указан') : (ticket.name || 'Не указан');
+  const note = viewerId && !publicCard && visibility.canViewTicket(viewerId, ticket) && typeof db.latestStaffNote === 'function'
+    ? await db.latestStaffNote(ticket.ticketId) : null;
   const details = [
+    note ? '🔒 Заметка · ' + e(staffDisplayName(note.author_id)) + ' — ' + e(boundedText(note.text, 300)) : '',
     ticket.routing?.state === 'offered' ? offerDeadline(ticket) : '',
     viewerId && ticket.assigned_to === viewerId ? '🔵 Моя' : visibility.isCommonTicket(ticket) ? '🟢 Общая' : '',
     manual && ticket.manual_source ? `Источник: ${e(MANUAL_SOURCE_LABELS[ticket.manual_source] || 'Другое')}` : '',
@@ -493,8 +497,9 @@ async function staffList(ctx: Context, view: db.StaffListView, page: number) {
   const list = checked.filter((t): t is ISupportee => Boolean(t && visibility.canViewTicket(actor, t)
     && (privateSurface || toPrivate || visibility.isCommonTicket(t))));
   const rows: Button[][] = list.map(t => [{ text: (privateSurface || toPrivate ? (t.routing?.state === 'offered' ? 'Ожидает принятия · ' : t.assigned_to === actor ? '🔵 Моя · ' : visibility.isCommonTicket(t) ? '🟢 Общая · ' : '') : '') + `#${t.ticketId} · ${statusName[t.status]} · ${boundedText(t.category || 'Общая', 18)}${isManualTicket(t) ? ' · вручную' : ''}`, callback_data: `tc:open:${t.ticketId}` }]);
-  if (privateSurface || toPrivate) rows.unshift([{ text: '📝 Создать заявку', callback_data: 'tm:manual:0' }], ...await dashboardTabs(actor, scope, view));
+  if (privateSurface || toPrivate) rows.unshift([{ text: '⚡ Быстро', callback_data: 'tm:quick:0' }, { text: '📝 Создать заявку', callback_data: 'tm:manual:0' }], ...await dashboardTabs(actor, scope, view));
   const nav: Button[] = [];
+  if (privateSurface && boardOrigin()) rows.unshift([{ text: '▦ Доска заявок', callback_data: 'tm:board:0' }]);
   if (page > 0) nav.push({ text: '◀️', callback_data: `tm:${view}:${page-1}` });
   if (more) nav.push({ text: '▶️', callback_data: `tm:${view}:${page+1}` });
   if (nav.length) rows.push(nav);
@@ -655,6 +660,16 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
       return true;
     }
     if (!privateStaff && !staffSurface(ctx)) { await ctx.answerCbQuery('Недоступно вне рабочей группы/темы.', true); return true; }
+    if (p[1] === 'board') {
+      const actor = String(ctx.from.id);
+      const url = privateStaff && team.canPerformAction(actor,'reply') && boardLink(actor);
+      if (!url) { await ctx.answerCbQuery('Доска недоступна.', true); return true; }
+      const sent = await visibility.sendToStaffPrivate(actor, 'Одноразовый вход на доску. Ссылка действует 2 минуты. Не пересылайте её.', {
+        protect_content:true, reply_markup:{ inline_keyboard:[[{ text:'Открыть в браузере', url }]] },
+      });
+      await ctx.answerCbQuery(sent ? 'Ссылка отправлена.' : 'Доставка ссылки не подтверждена.', !sent); return true;
+    }
+    if (p[1] === 'quick' && privateStaff) return manualIntake.startDraft(ctx, true);
     if (p[1] === 'manual') {
       return await manualIntake.startDraft(ctx);
     }

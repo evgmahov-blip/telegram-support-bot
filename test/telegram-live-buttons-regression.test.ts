@@ -37,7 +37,7 @@ const fakeDb: any = {
   cancelActiveManualDraft: jest.fn(async (actor, chat, thread) => { for (const d of drafts.values()) if (d.actor_id === actor && d.chat_id === chat && d.thread_id === thread && OPEN.includes(d.status)) d.status = 'cancelled'; }),
   claimManualDraftConfirm: jest.fn(async (t, actor, nonce) => { const d = drafts.get(t); if (!d || d.actor_id !== actor || d.confirm_nonce !== nonce || !((d.status === 'preview' && live(d)) || d.status === 'creating')) return null; d.status = 'creating'; return { ...d }; }),
   completeManualDraft: jest.fn(async (t, ticketId) => { Object.assign(drafts.get(t), { status: 'created', ticketId }); }),
-  createManualTicket: jest.fn(async (key, input) => { if (!tickets.has(key)) tickets.set(key, { ticketId: 101, userid: 'MANUAL:synthetic', messenger: 'telegram', status: 'open', assigned_to: null, updated_at: new Date('2026-11-14'), manual_source: input.source, external_client: input.client, linked_client_id: input.linkedClientId, ...input }); return { ticket: tickets.get(key), created: tickets.size === 1 }; }),
+  createManualTicket: jest.fn(async (key, input) => { if (!tickets.has(key)) tickets.set(key, { ticketId: 101, userid: 'MANUAL:synthetic', messenger: 'telegram', status: 'open', assigned_to: input.initialOwner || null, updated_at: new Date('2026-11-14'), manual_source: input.source, external_client: input.client, linked_client_id: input.linkedClientId, ...input }); return { ticket: tickets.get(key), created: tickets.size === 1 }; }),
   findManualDraftByPrompt: jest.fn().mockResolvedValue(null),
 };
 
@@ -161,6 +161,9 @@ beforeAll(() => {
     if (!t) return Promise.resolve(null) as any;
     Object.assign(t, update.$set); return Promise.resolve(db.Supportee.hydrate(t)) as any;
   });
+  jest.spyOn(db, 'latestStaffNote').mockResolvedValue(null);
+  jest.spyOn(db.Supportee, 'aggregate').mockImplementation((pipeline:any) => Promise.resolve(
+    rows.some(t => t.userid === profile.userid && matches(t,pipeline[0].$match)) ? [{ id:profileId }] : []) as any);
   jest.spyOn(db, 'getLatestTicketMessage').mockResolvedValue(null);
   jest.spyOn(db, 'getTicketResolution').mockResolvedValue(null);
   jest.spyOn(db, 'recordAnalyticsEventBestEffort').mockResolvedValue(undefined);
@@ -266,6 +269,28 @@ describe.each([false, true])('Telegram registered update routes, rich=%s', rich 
     await click(button('tm:home:0'));
     expect(renders().at(-1)?.payload).toBeDefined();
     expect(JSON.stringify(renders().at(-1))).toContain('tc:open:7');
+  });
+
+  it('creates an owned ticket in one DM message and two taps, never duplicating it', async () => {
+    await click('tm:home:0');
+    await click(button('tm:quick:0'));
+    await text('Лира — пропал доступ\nПроверить вечером');
+    const mine = button('mi:mine:');
+    await click(mine,43);
+    expect(tickets.size).toBe(0);
+    await click(mine);
+    await click(mine);
+    expect(tickets.size).toBe(1);
+    expect([...tickets.values()][0]).toMatchObject({ assigned_to:'42', external_client:'Лира',
+      description:'Лира — пропал доступ\nПроверить вечером' });
+    expect(rendered()).toContain('Ещё заявка');
+  });
+
+  it('shows notes on authorized private cards only, with escaped markup', async () => {
+    (db.latestStaffNote as jest.Mock).mockResolvedValueOnce({ text:'<важно>',author_id:'42' });
+    await click('tc:open:7');
+    expect(rendered()).toContain('&lt;важно&gt;');
+    expect(calls.filter(c=>String(c.payload.chat_id)==='-100').some(c=>JSON.stringify(c).includes('важно'))).toBe(false);
   });
 
   it.each(['phone', 'email', 'in_person', 'other'])('creates %s intake with and without a linked client only after confirmation', async source => {
