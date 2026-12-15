@@ -51,8 +51,8 @@ const eventName: Record<string, string> = {
 const doneText: Record<string, string> = { close: 'Заявка закрыта:', xfer: 'Заявка передана:', cancel: 'Ожидание ответа отменено:',
   share: 'Заявка стала общей:', unshare: 'Заявка стала личной:' };
 // Screens that can carry personal-ticket data open only in the actor's private chat with the bot.
-const PERSONAL_VIEWS = new Set(['team', 'mine', 'offered', 'active', 'closed']);
-const LIST_VIEWS = new Set(['team', 'new', 'mine', 'offered', 'common', 'active', 'closed']);
+const PERSONAL_VIEWS = new Set(['team', 'created', 'mine', 'offered', 'active', 'closed']);
+const LIST_VIEWS = new Set(['team', 'created', 'new', 'mine', 'offered', 'common', 'active', 'closed']);
 
 /** Event label for history rows; bounded numbers only, no free text from metadata. */
 function eventLabel(type: string, metadata?: Record<string, any>): string {
@@ -368,10 +368,10 @@ async function acknowledge(ctx: Context, text?: string, alert = false) {
 }
 
 /** Send a screen to the actor's own bot DM; never falls back to the shared chat. */
-async function answerPrivately(ctx: Context, text: string, rows: Button[][]): Promise<boolean> {
+async function answerPrivately(ctx: Context, text: string, rows: Button[][], alertOnDelivery = false): Promise<boolean> {
   const sent = await visibility.sendToStaffPrivate(String(ctx.from.id), text,
     { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } });
-  await acknowledge(ctx, sent ? 'Открыто в личном чате с ботом.' : visibility.PRIVATE_UNAVAILABLE, !sent);
+  await acknowledge(ctx, sent ? 'Открыто в личном чате с ботом.' : visibility.PRIVATE_UNAVAILABLE, alertOnDelivery || !sent);
   return Boolean(sent);
 }
 
@@ -445,8 +445,13 @@ export async function showUserHome(ctx: Context) {
 }
 
 export async function showStaffHome(ctx: Context, visibleFlow = false) {
+  // A group link opens the actor's private dashboard. It contains no ticket or staff identifier.
+  const username = (ctx as Context & { me?: { username?: string } }).me?.username;
+  const mine: Button = username && /^[a-zA-Z0-9_]{5,32}$/.test(username) && cache.config.pass_start === false
+    ? { text: '🔵 Мои заявки ↗', url: `https://t.me/${username}?start=tickets` }
+    : { text: '🔵 Мои заявки · в личку', callback_data: 'tm:mine:0' };
   const rows: Button[][] = [
-    [{ text: '🆕 Новые', callback_data: 'tm:new:0' }, { text: '🔵 Мои заявки', callback_data: 'tm:mine:0' }],
+    [{ text: '🆕 Новые', callback_data: 'tm:new:0' }, mine],
     [{ text: '🟢 Общие заявки', callback_data: 'tm:common:0' }, { text: '📂 Все активные', callback_data: 'tm:active:0' }],
     [{ text: '✅ Закрытые', callback_data: 'tm:closed:0' }],
     [{ text: '📝 Создать заявку вручную', callback_data: 'tm:manual:0' }],
@@ -482,6 +487,7 @@ async function dashboardTabs(actor: string, scope: db.StaffListScope, selected: 
   const counts = await Promise.all(views.map(v => typeof db.countStaffTickets === 'function' ? db.countStaffTickets(v, actor, scope) : null));
   const tabs = views.map((v, i) => [{ text: (v === selected ? '✓ ' : '') + ['🔵 Мои в работе', '⏳ Ожидают принятия', '🟢 Общие'][i]
     + (counts[i] == null ? '' : ` (${counts[i]})`), callback_data: `tm:${v}:0` }]);
+  tabs.splice(1, 0, [{ text: (selected === 'created' ? '✓ ' : '') + '📝 Созданные мной', callback_data: 'tm:created:0' }]);
   if (memberTeams(actor).length) tabs.push([{ text: 'Очередь моей команды', callback_data: 'tm:team:0' }]);
   return tabs;
 }
@@ -496,10 +502,12 @@ async function staffList(ctx: Context, view: db.StaffListView, page: number) {
   const checked = await Promise.all(fetched.slice(0, PAGE).map(t => visibility.freshTicket(t)));
   const list = checked.filter((t): t is ISupportee => Boolean(t && visibility.canViewTicket(actor, t)
     && (privateSurface || toPrivate || visibility.isCommonTicket(t))));
-  const rows: Button[][] = list.map(t => [{ text: (privateSurface || toPrivate ? (t.routing?.state === 'offered' ? 'Ожидает принятия · ' : t.assigned_to === actor ? '🔵 Моя · ' : visibility.isCommonTicket(t) ? '🟢 Общая · ' : '') : '') + `#${t.ticketId} · ${statusName[t.status]} · ${boundedText(t.category || 'Общая', 18)}${isManualTicket(t) ? ' · вручную' : ''}`, callback_data: `tc:open:${t.ticketId}` }]);
+  const caption = (t: ISupportee) => (privateSurface || toPrivate) && isManualTicket(t) && t.external_client
+    ? boundedText(t.external_client, 26) : boundedText(t.category || 'Общая', 18);
+  const rows: Button[][] = list.map(t => [{ text: (privateSurface || toPrivate ? (t.routing?.state === 'offered' ? 'Ожидает принятия · ' : t.assigned_to === actor ? '🔵 Моя · ' : visibility.isCommonTicket(t) ? '🟢 Общая · ' : '') : '') + `#${t.ticketId} · ${statusName[t.status]} · ${caption(t)}${isManualTicket(t) ? ' · вручную' : ''}`, callback_data: `tc:open:${t.ticketId}` }]);
   if (privateSurface || toPrivate) rows.unshift([{ text: '⚡ Быстро', callback_data: 'tm:quick:0' }, { text: '📝 Создать заявку', callback_data: 'tm:manual:0' }], ...await dashboardTabs(actor, scope, view));
   const nav: Button[] = [];
-  if (privateSurface && boardOrigin()) rows.unshift([{ text: '▦ Доска заявок', callback_data: 'tm:board:0' }]);
+  if ((privateSurface || toPrivate) && boardOrigin()) rows.unshift([{ text: '▦ Доска заявок', callback_data: 'tm:board:0' }]);
   if (page > 0) nav.push({ text: '◀️', callback_data: `tm:${view}:${page-1}` });
   if (more) nav.push({ text: '▶️', callback_data: `tm:${view}:${page+1}` });
   if (nav.length) rows.push(nav);
@@ -511,9 +519,12 @@ async function staffList(ctx: Context, view: db.StaffListView, page: number) {
   }
   rows.push([{ text: '🔄 Обновить', callback_data: `tm:${view}:${page}` }, { text: '🏠 Главная', callback_data: 'tm:home:0' }]);
   const pageText = page > 0 || more ? `\nСтраница ${page + 1}` : '';
-  const label = ({team:'Очередь моей команды', mine:'Мои в работе', offered:'Ожидают принятия', common:'Общие', active:'Все активные', closed:'Закрытые', new:'Новые'} as const)[view];
-  const text = `<b>${label}</b>\n${list.length ? 'Заявки' : 'Заявок нет'}${pageText}`;
-  if (toPrivate) await answerPrivately(ctx, text, rows);
+  const label = ({created:'Созданные мной', team:'Очередь моей команды', mine:'Мои в работе', offered:'Ожидают принятия', common:'Общие', active:'Все активные', closed:'Закрытые', new:'Новые'} as const)[view];
+  const hint = view === 'mine' && page === 0
+    ? '\nСоздали заявку, но не взяли её? Откройте «Созданные мной».'
+    : view === 'created' ? '\nЗдесь и закрытые заявки, пока у вас есть к ним доступ.' : '';
+  const text = `<b>${label}</b>\n${list.length ? 'Заявки' : 'Заявок нет'}${pageText}${hint}`;
+  if (toPrivate) await answerPrivately(ctx, text, rows, true);
   else await answer(ctx, text, rows);
 }
 
@@ -763,7 +774,8 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
   if (action === 'open') {
     const ownPanel = privateStaff || visibility.isCommonTicket(ticket);
     if (ownPanel) await ctx.answerCbQuery();
-    await refreshStaffCard(id);
+    // Opening the DM must not wait for, edit or republish a shared group card.
+    if (!privateStaff) await refreshStaffCard(id);
     const current = await db.getTicketById(id, null) || ticket;
     if (!visibility.canViewTicket(actor, current)) { await ctx.answerCbQuery('Заявка больше недоступна.', true); return true; }
     const raw = String(current.staff_card_chat_id || cache.config.staffchat_id).replace(/^-100/, '');

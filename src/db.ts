@@ -757,7 +757,7 @@ export async function listUserTickets(userId: string, page: number, pageSize = 6
     .skip(Math.max(0, page) * pageOffsetSize).limit(pageSize).lean<ISupportee[]>();
 }
 
-export type StaffListView = 'new' | 'mine' | 'offered' | 'common' | 'team' | 'active' | 'closed';
+export type StaffListView = 'new' | 'mine' | 'created' | 'offered' | 'common' | 'team' | 'active' | 'closed';
 /** common: shared-surface safe; visible: own + common; all: supervisor/admin authority. */
 export type StaffListScope = 'common' | 'visible' | 'all';
 const COMMON_TICKET_FILTER = { $and: [{ 'routing.team_id': null }, { 'routing.state': { $ne: 'offered' } }, { $or: [{ assigned_to: null }, { common_visible: true }] }] };
@@ -779,6 +779,8 @@ export function staffTicketFilter(view: StaffListView, actorId: string, scope: S
   const teamQueue = { ...ownTeam, 'routing.state': 'common', assigned_to: null };
   const base: Record<string, unknown> = view === 'team' ? { ...active, ...teamQueue } : view === 'new'
     ? { ...active, ...COMMON_TICKET_FILTER }
+    : view === 'created'
+      ? { created_by: actorId, status: { $in: ['open', 'waiting_user', 'closed'] } }
     : view === 'mine'
       ? { ...active, assigned_to: actorId, 'routing.state': { $ne: 'offered' } }
       : view === 'offered' ? { ...active, 'routing.state': 'offered', ...(scope === 'all' ? {} : { 'routing.offered_to': actorId }) }
@@ -1101,7 +1103,7 @@ export async function cancelActiveReplyCompose(staffId: string, chatId: string, 
 
 /** All wizard navigation is compare-and-set by token/actor/version. */
 export async function transitionManualDraft(token: string, actorId: string, version: number,
-  expected: Partial<Pick<IManualIntakeDraft, 'status'|'step'>>, set: Record<string, unknown>, expiresAt: Date) {
+  expected: Partial<Pick<IManualIntakeDraft, 'status'|'step'|'chat_id'|'thread_id'>>, set: Record<string, unknown>, expiresAt: Date) {
   return await ManualIntakeDraft.findOneAndUpdate(
     { token, actor_id: actorId, version, expires_at: { $gt: new Date() }, ...expected },
     { $set: { ...set, expires_at: expiresAt }, $inc: { version: 1 } }, { new: true },
