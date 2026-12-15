@@ -433,12 +433,12 @@ describe('Database Module', () => {
 describe('dashboard database scopes and counters', () => {
   const data = [
     {ticketId:1, assigned_to:'A', status:'open'},
-    {ticketId:2, assigned_to:'B', status:'open'},
-    {ticketId:3, assigned_to:null, status:'open'},
+    {ticketId:2, created_by:'A', assigned_to:'B', status:'open'},
+    {ticketId:3, created_by:'A', assigned_to:null, status:'open'},
     {ticketId:4, assigned_to:'B', common_visible:true, status:'waiting_user'},
     {ticketId:5, assigned_to:null, routing:{state:'offered',offered_to:'A'},status:'open'},
     {ticketId:6, assigned_to:null, routing:{state:'offered',offered_to:'B'},status:'open'},
-    {ticketId:7, assigned_to:'A', status:'closed'},
+    {ticketId:7, created_by:'A', assigned_to:'A', status:'closed'},
   ];
   function matches(t:any,q:any):boolean {
     return Object.entries(q).every(([k,v]:[string,any]) => {
@@ -450,6 +450,7 @@ describe('dashboard database scopes and counters', () => {
     });
   }
   it.each([
+    ['created','A','visible',[3,7]],['created','B','visible',[]],['created','boss','all',[]],
     ['mine','A','visible',[1]],['offered','A','visible',[5]],['common','A','visible',[3,4]],
     ['active','A','visible',[1,3,4,5]],['active','B','visible',[2,3,4,6]],
     ['active','boss','all',[1,2,3,4,5,6]],['offered','boss','all',[5,6]],

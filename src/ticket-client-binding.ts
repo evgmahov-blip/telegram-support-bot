@@ -47,10 +47,14 @@ export async function showClients(ctx: Context, actor: string, page: number,
     ...(page ? [{ text: '◀️', callback_data: navigate(page - 1) }] : []),
     ...(profiles.length > 6 ? [{ text: '▶️', callback_data: navigate(page + 1) }] : []),
   ]);
-  rows.push(...extra, [ui.STAFF_HOME]);
+  rows.push(...extra);
+  if (!extra.length) rows.push([ui.STAFF_HOME]);
   if (!team.getStaffRole(actor)) return;
-  await ui.answer(ctx, profiles.length ? 'Выберите клиента из доступных заявок.'
-    : 'Нет доступных профилей. Привязка клиента необязательна.', rows.filter(r => r.length));
+  const hint = extra.length
+    ? 'Можно отправить название текстом без привязки профиля или нажать «Без клиента».'
+    : 'Привязать можно профиль из доступных вам заявок.';
+  await ui.answer(ctx, (profiles.length ? '<b>Выберите клиента</b>\nНажмите на профиль и подтвердите выбор.'
+    : 'Нет доступных профилей.') + '\n' + hint, rows.filter(r => r.length));
 }
 
 function canBind(actor: string, t: db.ISupportee) {
@@ -94,8 +98,9 @@ export async function handleCallback(ctx: Context, p: string[]): Promise<boolean
   const profile = await accessibleClient(actor, p[4]);
   if (!profile) { await ctx.answerCbQuery('Клиент недоступен.', true); return true; }
   if (p[1] === 'pick') {
-    await ui.answer(ctx, `Связать заявку № ${id} с профилем ${ui.e(profile.messenger)}:${ui.e(profile.userid)}?\nСообщение клиенту не отправляется. Организация не подтверждается.`,
-      [[{ text: 'Подтвердить связь', callback_data: `cl:ok:${id}:${version}:${p[4]}` }], [ui.STAFF_HOME]]);
+    await ui.answer(ctx, `Связать заявку № ${id} с профилем ${ui.e(profile.organization || 'Клиент')} · ${ui.e(profile.messenger)}:${ui.e(profile.userid)}?\nСообщение клиенту не отправляется. Организация не подтверждается.`,
+      [[{ text: 'Подтвердить связь', callback_data: `cl:ok:${id}:${version}:${p[4]}` }],
+        [{ text:'⬅️ К списку клиентов', callback_data:`cl:list:${id}:0` }], [ui.STAFF_HOME]]);
   } else {
     const current = await db.getTicketById(id, null);
     if (!current || !canBind(actor, current) || !await accessibleClient(actor, p[4])) {
