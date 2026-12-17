@@ -81,7 +81,7 @@ Object.assign(fakeDb, {
 jest.mock('../src/db', () => ({ ...jest.requireActual('../src/db'), ...fakeDb }));
 jest.mock('../src/cache', () => ({ __esModule: true, default: {
   config: { owner_id: 'synthetic', staffchat_id: '-100', staffchat_type: 'telegram', staffchat_thread_id: 7,
-    parse_mode: 'HTML', categories: [], start_keyboard: [], user_commands: [], pass_start: true,
+    parse_mode: 'HTML', categories: [], start_keyboard: [], user_commands: [], pass_start: false,
     language: { helpCommandText: 'help', back: 'Back', services: 'Services', faqCommandText: 'FAQ', links: 'Links' } },
   staffMembers: new Map([
     ['42', { telegram_id: '42', name: 'Agent A', role: 'agent' }],
@@ -145,6 +145,7 @@ beforeAll(() => {
     return { ok: true, result: method === 'answerCallbackQuery' ? true :
       { message_id: messageId++, date: 1, chat: { id: Number((payload as any).chat_id), type: 'private' }, ...payload } } as any;
   });
+  Object.assign(addon, { platform: 'telegram' });
   addon.start();
   jest.spyOn(db, 'checkBan').mockResolvedValue(null);
   jest.spyOn(db, 'getTicketById').mockImplementation(async (id: number) => {
@@ -271,6 +272,49 @@ describe.each([false, true])('Telegram registered update routes, rich=%s', rich 
     expect(JSON.stringify(renders().at(-1))).toContain('tc:open:7');
   });
 
+  it('opens the private dashboard from the shared home without a ticket identifier', async () => {
+    await click('tm:home:0', 42, -100, 7);
+    expect(rendered()).toContain('https://t.me/synthetic_bot?start=tickets');
+    expect(rendered()).not.toContain('tc:open:');
+    calls.length = 0;
+    const n = updateId++;
+    await addon.bot.handleUpdate({ update_id:n, message:{ message_id:n, date:1,
+      from:{id:42,is_bot:false,first_name:'Synthetic'}, chat:{id:42,type:'private',first_name:'Synthetic'},
+      text:'/start tickets', entities:[{type:'bot_command', offset:0, length:6}] } });
+    expect(rendered()).toContain('tm:created:0');
+    expect(rendered()).toContain('tc:open:7');
+    expect(renders().every(c=>String(c.payload.chat_id)==='42')).toBe(true);
+  });
+
+  it('finds an unassigned manual ticket from the author tab and opens it', async () => {
+    Object.assign(row, { userid:'MANUAL:case', messenger:'manual', manual_source:'phone',
+      created_by:'42', assigned_to:null, external_client:'Склад' });
+    await click('tm:mine:0');
+    expect(rendered()).not.toContain('tc:open:7');
+    await click(button('tm:created:0'));
+    expect(rendered()).toContain('Склад');
+    await click(button('tc:open:7'));
+    expect(button('cl:list:7:')).toBe('cl:list:7:0');
+    expect(renders().some(c=>String(c.payload.chat_id)==='-100')).toBe(false);
+    calls.length = 0;
+    await click('tm:created:0', 43);
+    expect(rendered()).not.toContain('tc:open:7');
+  });
+
+  it('offers real profiles on the first client tap in quick intake', async () => {
+    await click('tm:quick:0');
+    await text('Печать');
+    await click(button('mi:f:'));
+    expect(rendered()).toContain('Synthetic Client');
+    await click(button('mi:pick:'));
+    await click(button('mi:clients:'));
+    await click(button('mi:pick:'));
+    await click(button('mi:selected:'));
+    expect([...drafts.values()][0].linked_client_id).toBe(profileId);
+    expect(button('mi:mine:')).toBeDefined();
+    expect(calls.some(c=>String(c.payload.chat_id)==='99')).toBe(false);
+  });
+
   it('creates an owned ticket in one DM message and two taps, never duplicating it', async () => {
     await click('tm:home:0');
     await click(button('tm:quick:0'));
@@ -302,7 +346,7 @@ describe.each([false, true])('Telegram registered update routes, rich=%s', rich 
       await text('Synthetic description');
       await click(button('mi:skip:'));
       if (linked) {
-        await click(button('mi:clients:'));
+        expect(rendered()).toContain('Synthetic Client');
         await click(button('mi:pick:'));
         expect(d.linked_client_id).toBeUndefined();
         await click(button('mi:selected:'));

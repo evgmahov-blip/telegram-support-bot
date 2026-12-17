@@ -58,11 +58,15 @@ async function showStep(ctx: Context, d: any) {
     await ticketUi.answer(ctx, '<b>Быстрая заявка</b>\nНапишите одним сообщением, например:\n\nЛира — не печатал принтер\nПерезапустил службу, тестовая страница вышла\n\nКлиент необязателен. Во второй строке — результат или что осталось сделать.', nav(d, false));
     return;
   }
-  const hint = step === 'client' ? 'Выберите существующий профиль или «Без клиента». Можно отправить краткое имя как справку; текст сам по себе не устанавливает связь.' : step === 'description'
+  if (step === 'client' && ticketUi.isStaffPrivate(ctx)) {
+    await showDraftClients(ctx, d.actor_id, d, 0);
+    return;
+  }
+  const hint = step === 'client' ? 'Нажмите «Выбрать клиента в личке», затем «Продолжить» в боте. Можно отправить название текстом без привязки или нажать «Без клиента».' : step === 'description'
     ? 'Отправьте обычный текст; можно несколько строк.' : 'Укажите телефон для звонка, email для почты. Для других источников также подойдёт @username. Можно пропустить.';
   const rows = nav(d);
   if (step === 'client') rows.unshift([
-    { text: 'Выбрать клиента', callback_data: `mi:clients:${d.token}:${d.version}:0` },
+    { text: 'Выбрать клиента в личке', callback_data: `mi:clients:${d.token}:${d.version}:0` },
     { text: 'Без клиента', callback_data: `mi:none:${d.token}:${d.version}` },
   ]);
   if (step === 'contact') rows.unshift([{ text: 'Пропустить', callback_data: `mi:skip:${d.token}:${d.version}` }]);
@@ -88,20 +92,18 @@ async function showPreview(ctx: Context, d: any) {
       [{ text: '✅ Сразу закрыть', callback_data: 'mi:done:' + key }, { text: '🔵 Взять себе', callback_data: 'mi:mine:' + key }],
       ...people.slice(0, 12).map(m => [{ text: 'Передать · ' + staffDisplayName(m.telegram_id).slice(0,40),
         callback_data: 'mi:give:' + key + ':' + m.telegram_id }]),
-      [{ text: 'Клиент', callback_data: 'mi:f:' + key + ':client' }, { text: 'Изменить текст', callback_data: 'mi:f:' + key + ':description' }],
+      [{ text: d.linked_client_id ? 'Сменить клиента' : 'Выбрать клиента', callback_data: 'mi:f:' + key + ':client' }, { text: 'Изменить текст', callback_data: 'mi:f:' + key + ':description' }],
       ...nav(d, false),
     ]);
     return;
   }
   const source = MANUAL_SOURCE_LABELS[d.source as db.ManualSource] || 'Другое';
-  await ticketUi.answer(ctx, `<b>Проверьте ручную заявку</b>\nСвязь с профилем: ${ticketUi.e(d.linked_client_id || 'без клиента')}\nИсточник: ${ticketUi.e(source)}\nКто обратился: ${ticketUi.e(d.client)}\nКонтакт: ${ticketUi.e(d.contact || '—')}\n\n<b>Что случилось</b>\n${ticketUi.e(d.description)}\n\nЗаявка появится в разделе «Новые». Клиенту ничего не отправляется.`, [
+  await ticketUi.answer(ctx, `<b>Проверьте ручную заявку</b>\nСвязь с профилем: ${d.linked_client_id ? 'подтверждена' : 'нет'}\nИсточник: ${ticketUi.e(source)}\nКто обратился: ${ticketUi.e(d.client)}\nКонтакт: ${ticketUi.e(d.contact || '—')}\n\n<b>Что случилось</b>\n${ticketUi.e(d.description)}\n\nЗаявка появится в разделе «Новые». Клиенту ничего не отправляется.`, [
     [{ text: '✅ Создать', callback_data: `mi:ok:${d.token}:${d.version}` }, { text: '✏️ Изменить', callback_data: `mi:edit:${d.token}:${d.version}` }], ...nav(d),
   ]);
 }
 
-export async function startDraft(ctx: Context, quick = false): Promise<boolean> {
-  const actor = ctx.from.id.toString();
-  if (!allowedSurface(ctx) || !canCreate(actor) || (quick && !ticketUi.isStaffPrivate(ctx))) { await ctx.answerCbQuery('Нет прав на создание заявок.', true); return true; }
+async function hasConflictingInput(ctx: Context, actor: string): Promise<boolean> {
   const thread = threadOf(ctx);
   if (typeof db.clearExpiredReplyComposes === 'function')
     await db.clearExpiredReplyComposes(actor, String(ctx.chat.id), thread);
@@ -120,6 +122,14 @@ export async function startDraft(ctx: Context, quick = false): Promise<boolean> 
     await ctx.answerCbQuery('Сначала сохраните или отмените запись решения.', true);
     return true;
   }
+  return false;
+}
+
+export async function startDraft(ctx: Context, quick = false): Promise<boolean> {
+  const actor = ctx.from.id.toString();
+  if (!allowedSurface(ctx) || !canCreate(actor) || (quick && !ticketUi.isStaffPrivate(ctx))) { await ctx.answerCbQuery('Нет прав на создание заявок.', true); return true; }
+  if (await hasConflictingInput(ctx, actor)) return true;
+  const thread = threadOf(ctx);
   const d = await db.startManualDraft(token(8), actor, String(ctx.chat.id), thread, expires());
   if (quick) {
     const started = await db.transitionManualDraft(d.token, actor, d.version, { status: 'source' },
@@ -137,12 +147,47 @@ export async function cancelActiveForHome(ctx: Context) {
     await db.cancelActiveReplyCompose(ctx.from.id.toString(), String(ctx.chat.id), threadOf(ctx));
 }
 
+function showDraftClients(ctx: Context, actor: string, d: db.IManualIntakeDraft, page: number) {
+  return ticketClient.showClients(ctx, actor, page, id => `mi:pick:${d.token}:${d.version}:${id}:${page}`,
+    next => `mi:clients:${d.token}:${d.version}:${next}`, [
+      [{ text: 'Без клиента', callback_data: `mi:none:${d.token}:${d.version}` }], ...nav(d),
+    ]);
+}
+
+// Only move a group draft once the author opens the private handoff.
+async function resumeClientSelection(ctx: Context, actor: string, d: db.IManualIntakeDraft | null, version: number) {
+  const stale = 'Кнопка устарела. Используйте актуальный экран.';
+  if (!ticketUi.isStaffPrivate(ctx) || threadOf(ctx) !== null || !d || d.actor_id !== actor ||
+      d.status !== 'input' || d.step !== 'client' || +new Date(d.expires_at) <= Date.now()) {
+    await ctx.answerCbQuery(stale, true); return true;
+  }
+  if (d.chat_id === actor && d.thread_id === null && d.version === version + 1) {
+    await showDraftClients(ctx, actor, d, 0);
+    await ctx.answerCbQuery(); return true;
+  }
+  if (d.chat_id !== String(cache.config.staffchat_id) || d.version !== version) {
+    await ctx.answerCbQuery(stale, true); return true;
+  }
+  if (await hasConflictingInput(ctx, actor)) return true;
+  if (await db.findAnyActiveManualDraft(actor, actor, null)) {
+    await ctx.answerCbQuery('Сначала завершите или отмените текущий черновик в личном чате.', true);
+    return true;
+  }
+  const moved = await db.transitionManualDraft(d.token, actor, version,
+    { status:'input', step:'client', chat_id:d.chat_id, thread_id:d.thread_id ?? null },
+    { chat_id:actor, thread_id:null, last_consumed_message_id:null }, expires());
+  if (!moved) { await ctx.answerCbQuery(stale, true); return true; }
+  await showDraftClients(ctx, actor, moved, 0);
+  await ctx.answerCbQuery(); return true;
+}
+
 export async function handleDraftCallback(ctx: Context, p: string[]): Promise<boolean> {
   const actor = ctx.from.id.toString(), action = p[1], t = p[2];
   if (!allowedSurface(ctx) || !canCreate(actor)) { await ctx.answerCbQuery('Нет прав на создание заявок.', true); return true; }
   const d = t ? await db.getManualDraft(t) : null;
-  if (!d || d.actor_id !== actor || d.chat_id !== String(ctx.chat.id) || (d.thread_id ?? null) !== threadOf(ctx)) { await ctx.answerCbQuery('Черновик устарел или принадлежит другому сотруднику.', true); return true; }
   const version = Number(p[3]);
+  if (action === 'resume') return resumeClientSelection(ctx, actor, d, version);
+  if (!d || d.actor_id !== actor || d.chat_id !== String(ctx.chat.id) || (d.thread_id ?? null) !== threadOf(ctx)) { await ctx.answerCbQuery('Черновик устарел или принадлежит другому сотруднику.', true); return true; }
   if (action === 'x') {
     const cancelled = d.version === version && await db.cancelManualDraft(t, actor, version);
     if (!cancelled) await ctx.answerCbQuery('Кнопка устарела.', true); else { await ticketUi.answer(ctx, 'Создание ручной заявки отменено.', [[ticketUi.STAFF_HOME]]); await ctx.answerCbQuery('Отменено.'); }
@@ -197,7 +242,7 @@ export async function handleDraftCallback(ctx: Context, p: string[]): Promise<bo
     }
     const { ticket } = await db.createManualTicket(t, { source: claimed.source, client: claimed.client, contact: claimed.contact, description: claimed.description, createdBy: actor, linkedClientId: claimed.linked_client_id });
     await db.completeManualDraft(t, ticket.ticketId); await ticketUi.refreshStaffCard(ticket.ticketId);
-    await ticketUi.answer(ctx, `Ручная заявка № ${ticket.ticketId} создана. Клиенту ничего не отправлялось.`, [[{ text: '⬅️ К заявке', callback_data: `tc:open:${ticket.ticketId}` }, ticketUi.STAFF_HOME]]);
+    await ticketUi.answer(ctx, `Ручная заявка № ${ticket.ticketId} создана в общей очереди. Нажмите «К заявке» → «Взять», чтобы она попала в «Мои в работе». Клиенту ничего не отправлялось.`, [[{ text: '⬅️ К заявке', callback_data: `tc:open:${ticket.ticketId}` }, ticketUi.STAFF_HOME]]);
     await ctx.answerCbQuery('Готово.'); return true;
   }
   let saved: any = null;
@@ -207,29 +252,27 @@ export async function handleDraftCallback(ctx: Context, p: string[]): Promise<bo
     }
     if (!ticketUi.isStaffPrivate(ctx)) {
       if (action !== 'clients') { await ctx.answerCbQuery('Подтверждение доступно в личном чате.', true); return true; }
-      const moved = await db.transitionManualDraft(t, actor, version, { status: 'input', step: 'client' },
-        { chat_id: actor, thread_id: null }, expires());
-      const sent = moved && await visibility.sendToStaffPrivate(actor, 'Продолжить выбор клиента для ручной заявки. Список доступен только в личном чате.', {
-        reply_markup: { inline_keyboard: [[{ text: 'Выбрать клиента', callback_data: `mi:clients:${t}:${moved.version}:0` }, ticketUi.STAFF_HOME]] },
+      const sent = await visibility.sendToStaffPrivate(actor, 'Продолжить выбор клиента для ручной заявки?', {
+        reply_markup: { inline_keyboard: [[{ text: 'Продолжить', callback_data: `mi:resume:${t}:${version}` }, ticketUi.STAFF_HOME]] },
       });
-      if (moved && !sent) {
-        const restored = await db.transitionManualDraft(t, actor, moved.version, { status:'input', step:'client' },
-          { chat_id:String(ctx.chat.id), thread_id:threadOf(ctx) }, expires());
-        if (restored) await showStep(ctx,restored);
-      }
-      await ctx.answerCbQuery(sent ? 'Продолжите в личном чате с ботом.' : visibility.PRIVATE_UNAVAILABLE, true); return true;
+      await ctx.answerCbQuery(sent ? 'Откройте личный чат с ботом и нажмите «Продолжить».' :
+        'Черновик сохранён. Откройте бота, нажмите /start и повторите выбор или нажмите «Без клиента» в группе.', true);
+      return true;
     }
     if (action === 'clients') {
-      await ticketClient.showClients(ctx, actor, Number(p[4]), (id) => `mi:pick:${t}:${version}:${id}`,
-        (page) => 'mi:clients:' + t + ':' + version + ':' + page,
-        [[{ text: 'Без клиента', callback_data: 'mi:none:' + t + ':' + version }]]);
+      await showDraftClients(ctx, actor, d, Number(p[4]));
       await ctx.answerCbQuery(); return true;
     }
     const profile = await ticketClient.accessibleClient(actor, p[4]);
     if (!profile) { await ctx.answerCbQuery('Клиент недоступен.', true); return true; }
     if (action === 'pick') {
-      await ticketUi.answer(ctx, `Связать заявку с профилем ${ticketUi.e(profile.messenger)}:${ticketUi.e(profile.userid)}? Это не подтверждает организацию и не отправляет сообщение.`,
-        [[{ text: 'Подтвердить клиента', callback_data: `mi:selected:${t}:${version}:${p[4]}` }], ...nav(d)]);
+      const page = Number(p[5] || 0);
+      if (!Number.isSafeInteger(page) || page < 0 || page > 100000) {
+        await ctx.answerCbQuery('Некорректная страница.', true); return true;
+      }
+      await ticketUi.answer(ctx, `Связать заявку с профилем ${ticketUi.e(profile.organization || 'Клиент')} · ${ticketUi.e(profile.messenger)}:${ticketUi.e(profile.userid)}? Это не подтверждает организацию и не отправляет сообщение.`,
+        [[{ text: 'Подтвердить клиента', callback_data: `mi:selected:${t}:${version}:${p[4]}` }],
+          [{ text: '⬅️ К списку клиентов', callback_data: `mi:clients:${t}:${version}:${page}` }], ...nav(d, false)]);
       await ctx.answerCbQuery(); return true;
     }
     saved = await db.transitionManualDraft(t, actor, version, { status: 'input', step: 'client' },

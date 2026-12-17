@@ -13,6 +13,9 @@ const fakeDb: any = {
       version: 0, client: null, description: null, contact: null, confirm_nonce: null, ticketId: null };
     drafts.set(token, d); return { ...d };
   }),
+  findActiveReplyCompose: jest.fn().mockResolvedValue(null),
+  findResolutionIntent: jest.fn().mockResolvedValue(null),
+  findAnyActiveManualDraft: jest.fn().mockResolvedValue(null),
   getManualDraft: jest.fn(async t => drafts.get(t) ? { ...drafts.get(t) } : null),
   findActiveManualDraft: jest.fn(async (actor, chat, thread) => {
     const d = [...drafts.values()].find(x => x.actor_id === actor && x.chat_id === chat && x.thread_id === thread && x.status === 'input' && live(x));
@@ -290,6 +293,12 @@ it('creates email intake without a client or contact and rejects a stale no-clie
 it('moves group client selection into the same engineer private draft and invalidates group buttons', async () => {
   const t = await start();
   await handleDraftCallback(cb(), ['mi','clients',t,'1','0']);
+  expect(current(t)).toMatchObject({ chat_id: '-100', version: 1 });
+  expect(JSON.stringify(jest.requireMock('../src/ticket-visibility').sendToStaffPrivate.mock.calls)).toContain('mi:resume:'+t+':1');
+  fakeDb.findAnyActiveManualDraft.mockResolvedValueOnce({ token:'another' });
+  await handleDraftCallback(privateCb(), ['mi','resume',t,'1']);
+  expect(current(t).chat_id).toBe('-100');
+  await handleDraftCallback(privateCb(), ['mi','resume',t,'1']);
   expect(current(t)).toMatchObject({ chat_id: '42', thread_id: null, version: 2, step: 'client' });
   await handleDraftCallback(cb(), ['mi','none',t,'2']);
   expect(current(t).step).toBe('client');
@@ -305,10 +314,17 @@ it('stays on contact for a malformed phone, preserving the description', async (
   expect(reply.mock.calls.at(-1)[1]).toContain('телефон');
 });
 
-it('restores a usable group draft when the private client panel is undeliverable', async () => {
+it('retains a usable group draft when the private client panel is undeliverable', async () => {
   const t=await start();
   jest.requireMock('../src/ticket-visibility').sendToStaffPrivate.mockResolvedValueOnce(null);
   await handleDraftCallback(cb(),['mi','clients',t,'1','0']);
-  expect(current(t)).toMatchObject({ chat_id:'-100',thread_id:7,version:3,step:'client' });
-  expect(callbacks()).toContain('mi:none:'+t+':3');
+  expect(current(t)).toMatchObject({ chat_id:'-100',thread_id:7,version:1,step:'client' });
+  expect(callbacks()).toContain('mi:none:'+t+':1');
+});
+
+it.each(['findActiveReplyCompose', 'findResolutionIntent'])('preserves the group draft during %s in the DM', async key => {
+  const t = await start();
+  fakeDb[key].mockResolvedValueOnce({ticketId:12});
+  await handleDraftCallback(privateCb(), ['mi','resume',t,'1']);
+  expect(current(t)).toMatchObject({chat_id:'-100',version:1,step:'client'});
 });
