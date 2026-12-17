@@ -16,6 +16,31 @@ export interface SubstituteRelationship extends EngineerRelationship {
   valid_from: Date;
   valid_until: Date;
 }
+export const OWNER_BINDING_SCHEMA = 'organization-owner-binding/v1' as const;
+export interface OwnerBindingEvent {
+  event: 'registered' | 'archived_by_rollback';
+  at: Date;
+  owner_version: number;
+  plan_digest: string;
+  operator: string;
+}
+/**
+ * Owner-side registration evidence written only by the operator registration CLI
+ * (src/organization-register-cli.ts). Never projected by the read repository/API.
+ * It does not grant any permission: Workspace central authorization stays authoritative.
+ */
+export interface OwnerBinding {
+  binding_schema: typeof OWNER_BINDING_SCHEMA;
+  owner_principal_ref: string;
+  owner_confirmation_ref: string;
+  idempotency_key: string;
+  name_key: string;
+  plan_digest: string;
+  receipt_digest: string;
+  registered_owner_version: number;
+  registered_at: Date;
+  history: OwnerBindingEvent[];
+}
 export interface OrganizationRecord {
   org_ref: OrgRef;
   owner_version: number;
@@ -25,6 +50,7 @@ export interface OrganizationRecord {
   primary_engineer?: EngineerRelationship | null;
   backup_engineers: EngineerRelationship[];
   substitutes: SubstituteRelationship[];
+  owner_binding?: OwnerBinding;
   created_at?: Date;
   updated_at?: Date;
 }
@@ -46,6 +72,27 @@ const SubstituteSchema = new mongoose.Schema({
   valid_from: { type: Date, required: true },
   valid_until: { type: Date, required: true },
 }, { _id: false });
+const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+const IDEMPOTENCY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}$/;
+const OwnerBindingEventSchema = new mongoose.Schema({
+  event: { type: String, enum: ['registered', 'archived_by_rollback'], required: true },
+  at: { type: Date, required: true },
+  owner_version: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  plan_digest: { type: String, required: true, match: DIGEST_PATTERN },
+  operator: { ...safeText, required: true },
+}, { _id: false });
+const OwnerBindingSchema = new mongoose.Schema({
+  binding_schema: { type: String, enum: [OWNER_BINDING_SCHEMA], required: true },
+  owner_principal_ref: { type: String, required: true, maxlength: 256, match: PRINCIPAL_PATTERN },
+  owner_confirmation_ref: { ...safeText, required: true },
+  idempotency_key: { type: String, required: true, match: IDEMPOTENCY_PATTERN },
+  name_key: { type: String, required: true, maxlength: 512 },
+  plan_digest: { type: String, required: true, match: DIGEST_PATTERN },
+  receipt_digest: { type: String, required: true, match: DIGEST_PATTERN },
+  registered_owner_version: { type: Number, required: true, min: 1, validate: Number.isSafeInteger },
+  registered_at: { type: Date, required: true },
+  history: { type: [OwnerBindingEventSchema], default: [] },
+}, { _id: false });
 
 export const OrganizationSchema = new mongoose.Schema<OrganizationRecord>({
   org_ref: {
@@ -60,9 +107,17 @@ export const OrganizationSchema = new mongoose.Schema<OrganizationRecord>({
   primary_engineer: { type: EngineerSchema, default: null },
   backup_engineers: { type: [EngineerSchema], default: [] },
   substitutes: { type: [SubstituteSchema], default: [] },
+  // Optional and absent on every pre-existing record; written only by the operator CLI.
+  owner_binding: { type: OwnerBindingSchema, default: undefined },
 }, { timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' }, autoCreate: false, autoIndex: false });
 
 OrganizationSchema.index({ 'org_ref.authority': 1, 'org_ref.instance': 1, 'org_ref.id': 1 }, { unique: true });
+// Partial: records without owner_binding (legacy/other writers) are never constrained.
+// Created explicitly by the registration CLI on apply only (autoIndex stays disabled).
+OrganizationSchema.index({ 'owner_binding.idempotency_key': 1 },
+  { unique: true, partialFilterExpression: { 'owner_binding.idempotency_key': { $type: 'string' } } });
+OrganizationSchema.index({ 'org_ref.instance': 1, 'owner_binding.name_key': 1 },
+  { unique: true, partialFilterExpression: { 'owner_binding.name_key': { $type: 'string' } } });
 OrganizationSchema.pre('validate', function validateRelationships(next) {
   const backups = this.backup_engineers || [];
   const priorities = backups.map((b) => b.priority);

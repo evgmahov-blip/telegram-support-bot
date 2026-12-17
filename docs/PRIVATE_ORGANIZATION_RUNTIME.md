@@ -36,6 +36,11 @@ reads. The repository uses `db.Supportee` and its existing connection and owner
 collection namespace. Model auto-creation/indexing remains disabled. This change
 does not populate organizations or enable writes of non-null OrgRefs.
 
+Exception: `organization-model.ts` has one additive change since PR37 — the
+optional `owner_binding` subdocument and two partial unique indexes used by the
+operator registration CLI (`docs/ORGANIZATION_REGISTRATION.md`). The read
+projection is unchanged, so the binding is never exposed by `/internal/v1`.
+
 Provisioning a real private binding and VM3902 deployment require the owner's
 separate release/activation task. The paired consumer is
 `ainok-workspace-site-runtime-20261109`.
