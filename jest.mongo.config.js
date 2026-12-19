@@ -11,8 +11,15 @@ const paired = Boolean(process.env.AINOK_COPY && process.env.AINOK_CONCLUSION_CO
 if (process.env.AINOK_E2E_REQUIRED === '1' && !paired) {
     throw new Error('AINOK_E2E_REQUIRED=1 needs both AINOK_COPY and AINOK_CONCLUSION_COPY');
 }
+// The production model chain inside the native suite (host v2 -> PG authority -> relay) needs a disposable PostgreSQL.
+// Required paired runs (AINOK_E2E_REQUIRED=1, or AINOK2_REQUIRE_PG_TESTS=1) must not skip it: fail at config load.
+const pgChain = paired && Boolean(process.env.AINOK2_TEST_PG_BIN);
+if (paired && !pgChain && (process.env.AINOK_E2E_REQUIRED === '1' || process.env.AINOK2_REQUIRE_PG_TESTS === '1')) {
+    throw new Error('a required paired run needs AINOK2_TEST_PG_BIN (and psycopg via AINOK2_TEST_PSYCOPG_PATH or the system)');
+}
 // Recorded in the run log either way.
 process.stderr.write(`test:mongo: native AINOK2 conclusion suite ${paired ? 'included' : 'excluded (not a paired run)'}\n`);
+if (paired) process.stderr.write(`test:mongo: PG authority + relay chain ${pgChain ? 'included' : 'skipped (no AINOK2_TEST_PG_BIN)'}\n`);
 
 module.exports = {
     preset: 'ts-jest',

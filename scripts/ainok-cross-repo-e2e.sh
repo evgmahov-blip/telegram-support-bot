@@ -7,6 +7,8 @@
 # Required: AINOC_1174_TREE = the exact pinned AINOC #1174 tree (supplied by the runner, no secrets). Its pins are
 # verified with AINOK spikes.runtime.workspace_support.verify_pins and tests.test_workspace_support_staff_permissions
 # must run with zero skips. The receipt must be written outside both checkouts.
+# Required too (jest.mongo.config.js fails at load otherwise): AINOK2_TEST_PG_BIN (initdb/pg_ctl) and psycopg, from
+# the system or AINOK2_TEST_PSYCOPG_PATH (+ LD_LIBRARY_PATH for libpq), for the PG authority + relay chain test.
 set -euo pipefail
 ainok=$(cd "$1" && pwd -P); bot_sha=$2; ainok_sha=$3; receipt=$4
 bot=$(cd "$(dirname "$0")/.." && pwd -P)

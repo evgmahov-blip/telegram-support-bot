@@ -50,8 +50,8 @@ import * as ai from '../../src/ai-engineer';
 import http from 'http';
 import { spawn } from 'child_process';
 import { mountOrganizationRuntime } from '../../src/organization-runtime';
-import { executeBridge, bridgeDependencies } from '../../src/ai-engineer-bridge';
-import { initializeEngineerIndexes } from '../../src/ai-engineer-store';
+import { executeBridge, bridgeDependencies, engineerPolicy, summarizerProjection } from '../../src/ai-engineer-bridge';
+import { EngineerStore, initializeEngineerIndexes } from '../../src/ai-engineer-store';
 import { EngineerWorker } from '../../src/ai-engineer-worker';
 
 const SCOPE = 'it-support-scope';
@@ -118,11 +118,20 @@ async function call(actor: string, ticket: number, what: 'context' | 'actions', 
   return request(method, p, headers, method === 'POST' ? body : undefined);
 }
 
+// The production model chain (real PG authority + relay) runs only with a disposable PostgreSQL; jest.mongo.config.js
+// fails a required paired run at load time when it is missing, so it is never silently skipped there.
+const PG_ENV = ['AINOK2_TEST_PG_BIN', 'AINOK2_TEST_PSYCOPG_PATH', 'LD_LIBRARY_PATH', 'AINOK2_REQUIRE_PG_TESTS'];
+const PG_CHAIN = Boolean(process.env.AINOK2_TEST_PG_BIN);
+
 function runDriver(input: Record<string, unknown>, timeoutMs = 30000) {
   const script = path.join(process.env.AINOK_CONCLUSION_COPY!, 'tests/local_support_conclusion_e2e_driver.py');
   return new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
     // Async child: this event loop serves the bridge RPC the child connects to. Minimal env, no network.
-    const child = spawn('python3', ['-I', '-B', script], { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH || '/usr/bin:/bin' } });
+    // The PG chain additionally gets only the disposable-PG locations (no DSN, key or network).
+    const pgEnv = input.authority === 'pg'
+      ? Object.fromEntries(PG_ENV.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]!])) : {};
+    const child = spawn('python3', ['-I', '-B', script], { stdio: ['pipe', 'pipe', 'pipe'],
+      env: { PATH: process.env.PATH || '/usr/bin:/bin', ...pgEnv } });
     let stdout = '', stderr = '';
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', (c) => { stdout += c; }); child.stderr.on('data', (c) => { stderr += c; });
@@ -274,4 +283,69 @@ describe('AINOK2 run_local_conclusion against the real bridge', () => {
     expect(() => ai.validateConclusion(out.conclusion, job)).toThrow('evidence_unknown');
     expect(sent).toEqual([]);
   });
+
+  (PG_CHAIN ? test : test.skip)('signed gateway -> worker -> host v2 entry point -> PG permit -> transport -> relay -> fixed guest model -> publish -> close', async () => {
+    const id = await handedOffTicket('Find why the router reboots');
+    const store = new EngineerStore(engineerPolicy);
+    const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+    // A direct collector claim on a v2 task is refused by the task contract itself.
+    await expect(store.claim(id, job.request_id, 'collector', randomUUID())).rejects.toMatchObject({ code: 'invalid_stage' });
+    // The pinned snapshot is byte-stable when the client writes again after the handoff.
+    const before = summarizerProjection(job, Date.now());
+    await db.persistTicketMessage(id, 'user', `client-${id}`, 'NEWER client message after the handoff');
+    await new EngineerWorker().tick();
+    const pinned = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+    expect(ai.canonical(summarizerProjection(pinned, Date.now()))).toBe(ai.canonical(before));
+
+    const run = await runDriver({ authority: 'pg', socket: bridgeSocket, scope: SCOPE, claim_id: randomUUID(), content: 'valid',
+      conclusion_protocol: 'support-conclusion-v2' }, 150000);
+    expect({ code: run.code, signal: run.signal, stderr: run.stderr }).toEqual({ code: 0, signal: null, stderr: '' });
+    const out = JSON.parse(run.stdout);
+    // Optional receipt for the reviewer: the exact driver output (synthetic data, no secrets: the key is a test constant).
+    if (process.env.AINOK_E2E_EVIDENCE_DIR) {
+      fs.writeFileSync(path.join(process.env.AINOK_E2E_EVIDENCE_DIR, 'pg-relay-chain.driver.json'), run.stdout);
+    }
+    // Normal entry point: exit 0 / published; the second entry-point pass finds the queue empty.
+    expect([out.exit, out.outcome.status, out.outcome.ticket_id, out.outcome.model_invoked]).toEqual([0, 'published', id, true]);
+    expect(out.second).toEqual({ exit: 0, outcome: { status: 'idle' } });
+    expect(out.operations).toEqual(['claim-summarizer', 'summarizer-status', 'summarizer-status', 'publish-conclusion',
+      'claim-summarizer']);
+    // The real PG permit, its admission event and the single child all name the same child and wire.
+    expect(out.permits).toHaveLength(1);
+    const permit = out.permits[0];
+    expect([permit.kind, permit.scope, permit.route_id, permit.model]).toEqual(
+      ['native_request_permit_v1', 'LIVE_LOCAL_SUPPORT_CONCLUSION', 'local-engineer', 'local-engineer']);
+    expect(permit.context_digest).toBe(before.snapshot_digest); // PG parent bound to the Mongo v2 snapshot
+    expect(out.admitted_events).toEqual([{ effect_id: permit.child_effect_id, permit }]);
+    expect(out.children).toEqual([{ child_effect_id: permit.child_effect_id, wire_digest: permit.wire_digest, state: 'SUCCEEDED' }]);
+    // The relay received exactly that child in X-Ainok2-Child-Effect, bound to the same wire digest, once.
+    expect(out.relay_dispatches).toEqual([{ child_effect_id: permit.child_effect_id, wire_digest: permit.wire_digest,
+      request_bytes: expect.any(Number) }]);
+    expect(out.permit_checks).toEqual({ header: permit.child_effect_id, binding_wire_digest: permit.wire_digest,
+      genuine: 'accepted', other_child: 'native_transport_permit_binding_invalid',
+      token_child_swapped: 'native_transport_permit_binding_invalid', other_wire: 'native_transport_permit_binding_invalid',
+      token_wire_swapped: 'native_transport_permit_binding_invalid', replay: { status: 409, code: 'replay_refused' } });
+    // One guest POST in total (the replay and the second pass sent nothing); the child header never reaches the model.
+    expect([out.model_sends_before_replay, out.model_sends]).toEqual([1, 1]);
+    expect(out.model_auth).toEqual([['Authorization']]);
+    expect(out.model_header_names[0]).not.toContain('x-ainok2-child-effect');
+    const prompt = JSON.parse(out.prompts[0]);
+    expect(prompt).toEqual({ input: before.input, ticket_context: before.ticket_context });
+    expect(out.prompts[0]).not.toMatch(/NEWER client message|hunter2|model number|client-\d|7000001|ainok2:/);
+
+    const done = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+    expect([done.state, done.conclusion]).toEqual(['awaiting_operator', out.conclusion]);
+    await new EngineerWorker().tick();
+    expect(await db.AnalyticsEvent.countDocuments({ ticketId: id, type: 'ai.conclusion_created' })).toBe(1);
+    let ctx = await call('ainok2:alice', id, 'context');
+    expect(ctx.json.ai_engineer).toMatchObject({ state: 'awaiting_operator',
+      evidence: { source: 'ticket_service_only', infrastructure_checked: false },
+      customer_reply_draft: { text: out.conclusion.customer_reply_draft, sent_to_client: false } });
+    ctx = await call('ainok2:alice', id, 'context');
+    const close = await call('ainok2:alice', id, 'actions', { op: 'close', idempotency_key: randomUUID(), version: ctx.json.ticket.version,
+      base: 0, cause: 'Power instability', actions: 'Asked for the power log', check: 'No reboots for 24h', confirm: true });
+    expect([close.status, close.json.client_notified]).toEqual([200, false]);
+    expect((await call('ainok2:alice', id, 'context')).json.ticket.status).toBe('closed');
+    expect(sent).toEqual([]);
+  }, 200000);
 });
