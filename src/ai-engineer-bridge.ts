@@ -4,6 +4,9 @@ import * as db from './db';
 import * as ai from './ai-engineer';
 import { EngineerStore, EngineerTicket, initializeEngineerIndexes } from './ai-engineer-store';
 import * as catalog from './ai-engineer-catalog';
+import { isAbsolute } from 'path';
+import { orgBindingAllowed, parseOrgAiBindings, type ParsedOrgAiBindings } from './ainok-org-ai-bindings';
+import { parseOrgRef } from './organization-domain';
 
 export const OPERATIONS = ['publish-catalog', 'claim-checks', 'publish-checks', 'request-status', 'cancel-checks',
   'claim-summarizer', 'summarizer-status', 'publish-conclusion', 'fail-conclusion'] as const;
@@ -80,7 +83,29 @@ export interface BridgeDependencies {
   findSummarizer: (excluded: string[]) => Promise<EngineerTicket | null>;
   publishCatalog: typeof catalog.publishCatalog;
   bindingAllowed: typeof catalog.requireCatalogBinding;
+  /** Organization scope of AINOK2 gateway tasks; a no-op for tasks without org_ref (Telegram). */
+  orgAllowed?: (ticket: EngineerTicket, job: ai.EngineerTask) => void; // default: requireOrgBinding
   clock: () => number;
+}
+/** The protected staffAiBindings of the configured private binding module, read fresh; null if unavailable. */
+function loadOrgAiBindings(): ParsedOrgAiBindings | null {
+  try {
+    const modulePath = (cache.config as any).organization_private_runtime_module;
+    if (typeof modulePath !== 'string' || !isAbsolute(modulePath)) return null;
+    const binding = require(modulePath);
+    return parseOrgAiBindings(binding?.staffAiBindings, binding?.sourceInstance);
+  } catch { return null; }
+}
+/**
+ * Fail closed for a scoped task unless the ticket still belongs to the exact OrgRef the task was admitted for and
+ * the protected map still lists the task's exact binding for it. Refusal looks like an unavailable binding.
+ */
+export function requireOrgBinding(ticket: EngineerTicket, job: ai.EngineerTask, map: () => ParsedOrgAiBindings | null = loadOrgAiBindings): void {
+  if (job.org_ref === undefined) return;
+  let ticketOrg = null;
+  try { ticketOrg = parseOrgRef((ticket as any).organization_ref, job.org_ref.instance); } catch { ticketOrg = null; }
+  ai.requireEngineer(ticketOrg && ticketOrg.id === job.org_ref.id
+    && orgBindingAllowed(map(), job.org_ref, job.binding), 'binding_unavailable');
 }
 export function bridgeDependencies(): BridgeDependencies {
   return { policy: engineerPolicy, store: new EngineerStore(engineerPolicy),
@@ -127,7 +152,8 @@ export function bridgeDependencies(): BridgeDependencies {
           ] } },
         ] }).sort({ 'ai_engineer.created_at': 1 }).lean() as unknown as EngineerTicket | null;
     },
-    publishCatalog: catalog.publishCatalog, bindingAllowed: catalog.requireCatalogBinding, clock: Date.now };
+    publishCatalog: catalog.publishCatalog, bindingAllowed: catalog.requireCatalogBinding,
+    orgAllowed: (ticket, job) => requireOrgBinding(ticket, job), clock: Date.now };
 }
 export async function executeBridge(operation: string, payload: unknown, d: BridgeDependencies): Promise<unknown> {
   ai.requireEngineer((OPERATIONS as readonly string[]).includes(operation), 'operation_denied');
@@ -146,7 +172,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
       const ticket = await d.store.read(prior.ticketId), job = ticket.ai_engineer;
       ai.requireEngineer(job && ai.current(job, ticket, policy), 'authority_changed');
       ai.canaryWindow(policy, now);
-      await d.bindingAllowed(policy.scope, job.binding, now);
+      await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
       ai.requireEngineer(job.summarizer?.claim_id === p.claim_id && job.summarizer.until > now
         && job.expires_at > now && job.state === 'summarizing', 'lease_stale');
       const projection = summarizerProjection(job, now);
@@ -162,7 +188,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
       excluded.push(job.request_id);
       if (!ai.current(job, ticket, policy)) { await d.store.repair(ticket.ticketId); continue; }
       try {
-        await d.bindingAllowed(policy.scope, job.binding, now);
+        await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
         const projection = summarizerProjection(job, now);
         const claimed = await d.store.claimSummarizer(ticket.ticketId, job.request_id, p.claim_id, projection.snapshot_digest);
         return { protocol: ai.CONCLUSION_PROTOCOL, status: 'claimed', claim_id: p.claim_id,
@@ -194,7 +220,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
       return failureReceiptResponse(job, p.snapshot_digest);
     }
     ai.requireEngineer(ai.current(job, ticket, policy), 'authority_changed');
-    await d.bindingAllowed(policy.scope, job.binding, now);
+    await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
     const projection = summarizerProjection(job, now);
     ai.requireEngineer(job.summarizer_snapshot_digest === p.snapshot_digest
       && projection.snapshot_digest === p.snapshot_digest, 'snapshot_changed');
@@ -225,7 +251,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
       const ticket = await d.store.read(prior.ticketId), job = ticket.ai_engineer;
       ai.requireEngineer(job && ai.current(job, ticket, policy), 'authority_changed');
       ai.canaryWindow(policy, now);
-      await d.bindingAllowed(policy.scope, job.binding, now);
+      await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
       ai.requireEngineer(job.collector?.claim_id === p.claim_id && job.collector.until > now && job.expires_at > now, 'lease_stale');
       return { status: job.state, task: publicEnvelope(job), claim_id: p.claim_id, lease_until: job.collector.until, execution_allowed: false };
     }
@@ -237,7 +263,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
       excluded.push(job.request_id);
       if (!ai.current(job, ticket, policy)) { await d.store.repair(ticket.ticketId); continue; }
       try {
-        await d.bindingAllowed(policy.scope, job.binding, now);
+        await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
         const claimed = await d.store.claim(ticket.ticketId, job.request_id, 'collector', p.claim_id);
         return { status: claimed.state, task: publicEnvelope(claimed), claim_id: p.claim_id,
           lease_until: claimed.collector!.until, execution_allowed: false };
@@ -253,7 +279,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
     ai.requireEngineer(Number.isSafeInteger(p.ticket_id) && Number(p.ticket_id) > 0, 'invalid_ticket');
     const ticket = await d.store.read(Number(p.ticket_id)), job = ticket.ai_engineer;
     ai.requireEngineer(job?.request_id === p.request_id && ai.current(job, ticket, policy), 'authority_changed');
-    await d.bindingAllowed(policy.scope, job.binding, now);
+    await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
     const valid = job.collector?.claim_id === p.claim_id && job.collector.until > now && job.expires_at > now && job.state === 'collecting';
     return { status: job.state, eligible: Boolean(valid), task: publicEnvelope(job), execution_allowed: false };
   }
@@ -264,7 +290,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
   const ticket = await d.store.read(Number(p.ticket_id)), job = ticket.ai_engineer;
   ai.requireEngineer(job?.request_id === p.request_id && job.revision === p.revision
     && job.authority_digest === p.authority_digest && job.policy_fingerprint === p.policy_fingerprint, 'result_binding_changed');
-  await d.bindingAllowed(policy.scope, job.binding, now);
+  await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
   const result = operation === 'publish-checks' ? p.result : {
     status: 'failed', facts: [], unknowns: ['collector_cancelled'], completed_at: now, execution_allowed: false,
   };

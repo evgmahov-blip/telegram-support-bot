@@ -15,6 +15,7 @@ import { EngineerStore } from './ai-engineer-store';
 import { engineerPolicy } from './ai-engineer-bridge';
 import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { refreshStaffCard } from './ticket-ui';
+import { orgBindingAllowed, parseOrgAiBindings, type OrgAiBindings } from './ainok-org-ai-bindings';
 
 /**
  * AINOK2 -> support-bot ticket operations on the one existing MongoDB ticket system.
@@ -36,13 +37,53 @@ export const OPERATION_FIELDS: Record<Operation, string[]> = {
 };
 export const PATH = /^\/internal\/v1\/organizations\/([^/]+)\/tickets\/([1-9]\d{0,14})\/(context|actions)$/;
 const KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export { KEY as IDEMPOTENCY_KEY };
 const HISTORY_LIMIT = 30;
+const OPERATIONS_LIMIT = 20;
+
+// --- Request boundary: every POST /actions field is checked here, before RBAC calls, the ledger or any effect ---
+/** Thrown for malformed requests; `field` names the first offending field (never echoes its value). */
+export class InvalidRequest extends Error { constructor(readonly field: string) { super('invalid_request'); } }
+type Check = (value: unknown) => boolean;
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+/** Plain JSON string, bounded length, no control characters except tab/newline/CR. */
+const str = (min: number, max: number): Check => (v) =>
+  typeof v === 'string' && v.length <= max && v.trim().length >= min && !CONTROL.test(v);
+const int = (min: number, max: number): Check => (v) =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
+export const FIELD_RULES: Record<string, Check> = {
+  idempotency_key: (v) => typeof v === 'string' && KEY.test(v),
+  version: (v) => typeof v === 'string' && /^[\x21-\x7e]{1,200}$/.test(v),   // ticketVersion() stamp
+  text: str(1, 2000),                                                        // board note limit
+  target: (v) => typeof v === 'string' && /^[0-9a-f]{24}$/.test(v),          // staffRef from context.colleagues
+  goal: str(1, 2000),                                                        // ai.snapshotInput goal limit
+  binding_id: (v) => typeof v === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(v), // ai.validateBinding
+  binding_version: int(1, Number.MAX_SAFE_INTEGER),
+  base: int(0, 1_000_000),                                                   // resolution current_version
+  cause: str(0, 1000), actions: str(1, 2000), check: str(0, 1000),           // finishWork limits
+  confirm: (v) => v === true,                                                // explicit human confirmation
+};
+export type ActionRequest = { op: Operation; idempotency_key: string; version: string } & Record<string, unknown>;
+export function validateAction(body: unknown): ActionRequest {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new InvalidRequest('body');
+  const b = body as Record<string, unknown>;
+  if (typeof b.op !== 'string' || !Object.prototype.hasOwnProperty.call(OPERATION_PERMISSIONS, b.op)) throw new InvalidRequest('op');
+  const allowed = ['op', 'idempotency_key', 'version', ...OPERATION_FIELDS[b.op as Operation]];
+  for (const key of Object.keys(b)) if (!allowed.includes(key)) throw new InvalidRequest(key);
+  for (const key of allowed.slice(1)) if (!(key in b) || !FIELD_RULES[key](b[key])) throw new InvalidRequest(key);
+  return b as ActionRequest;
+}
 
 export interface TicketGatewayConfig {
   sourceInstance: string; workloadVerifier: WorkloadVerifier; centralAuthorizer: CentralAuthorizer;
   /** Trusted server-owned map: AINOK2 principal_ref -> registered staff Telegram ID. */
   staffPrincipals: Readonly<Record<string, string>>;
+  /** Optional trusted map: organization UUID (of this sourceInstance) -> exact catalog references it may use. */
+  orgAiBindings?: OrgAiBindings;
 }
+
+// --- Per-organization AI resources: references into the one existing catalog, never a second catalog ---
+export { parseOrgAiBindings, type OrgAiBindings } from './ainok-org-ai-bindings';
 
 class GatewayError extends Error { constructor(readonly status: number, readonly code: string) { super(code); } }
 function deny(status: number, code: string): never { throw new GatewayError(status, code); }
@@ -92,12 +133,16 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
   const sourceInstance = validateInstance(config.sourceInstance);
   const principals = new Map(Object.entries(config.staffPrincipals || {}));
   if (!principals.size) throw new Error('staff principal map required');
+  const orgAi = parseOrgAiBindings(config.orgAiBindings, sourceInstance);
+  /** Exact OrgRef (authority, sourceInstance, id) -> allowed catalog references; none without explicit configuration. */
+  const aiAllowed = (org: OrgRef, b: { binding_id: unknown; binding_version: unknown }) => orgBindingAllowed(orgAi, org, b);
   const store = new EngineerStore(engineerPolicy);
   const express = require('express');
   const router = express.Router();
   router.use(express.raw({ type: () => true, limit: '16kb' }));
 
-  async function authorize(req: any, permission: TicketPermission) {
+  /** Signature over method, full path, headers and the exact raw body. No RBAC, no database. */
+  async function authenticate(req: any) {
     const match = PATH.exec(req.path);
     if (!match) deny(404, 'not found');
     let org: OrgRef;
@@ -112,6 +157,12 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       return deny(error instanceof WorkloadVerifierUnavailableError ? 503 : 401,
         error instanceof WorkloadVerifierUnavailableError ? 'source unavailable' : 'unauthorized');
     }
+    return { principal: actor.principal_ref, org, raw, ticketId: Number(match[2]) };
+  }
+
+  /** Central RBAC for this permission and organization, bot staff registry, ticket organization and visibility. */
+  async function authorize(auth: Awaited<ReturnType<typeof authenticate>>, permission: TicketPermission) {
+    const { org, raw } = auth, actor = { principal_ref: auth.principal };
     let refs: OrgRef[]; let decision;
     try {
       const validated = validateDecision(await config.centralAuthorizer.authorize({
@@ -123,8 +174,7 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     const staff = principals.get(actor.principal_ref) as string;
     // The bot's own staff registry stays authoritative: a removed engineer is denied even if central RBAC lags.
     if (!staff || !team.getStaffRole(staff) || !team.canPerformAction(staff, 'reply')) deny(403, 'forbidden');
-    const ticketId = Number(match[2]);
-    const ticket = await db.getTicketById(ticketId, null);
+    const ticket = await db.getTicketById(auth.ticketId, null);
     // Another organization's ticket is indistinguishable from a missing one.
     let ticketOrg: OrgRef | null = null;
     try { ticketOrg = ticket ? parseOrgRef((ticket as any).organization_ref, sourceInstance) : null; } catch { ticketOrg = null; }
@@ -133,15 +183,17 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     return { principal: actor.principal_ref, staff, org, ticket: ticket as db.ISupportee, raw, decision };
   }
 
-  async function context(staff: string, ticket: db.ISupportee, org: OrgRef) {
+  async function context(staff: string, ticket: db.ISupportee, org: OrgRef, principal: string) {
     const id = ticket.ticketId;
-    const [events, resolution, engineer] = await Promise.all([
+    const [events, resolution, engineer, operations] = await Promise.all([
       db.getTicketTimelinePage(id, 0, HISTORY_LIMIT + 1, true, HISTORY_LIMIT), db.getTicketResolution(id), store.read(id),
+      AinokTicketOperation.find({ ticket_id: id, principal_ref: principal, org_id: org.id }, { result: 0, request_digest: 0 })
+        .sort({ created_at: -1 }).limit(OPERATIONS_LIMIT).lean(),
     ]);
     let bindings: Array<{ binding_id: string; binding_version: number; display_label: string }> = [];
     try {
       const policy = engineerPolicy();
-      if (policy.enabled) bindings = (await readCatalog(policy.scope)).entries
+      if (policy.enabled) bindings = (await readCatalog(policy.scope)).entries.filter((b) => aiAllowed(org, b))
         .map((b) => ({ binding_id: b.binding_id, binding_version: b.binding_version, display_label: b.display_label }));
     } catch { bindings = []; }
     const manage = !!ticket.assigned_to && ticket.status !== 'closed'
@@ -163,28 +215,33 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       ai_engineer: aiView(engineer.ai_engineer), ai_bindings: bindings,
       colleagues: manage ? colleagues(staff, ticket) : [],
       permissions: { manage },
+      // The caller's own operations on this ticket. `unknown` means the effect may or may not have happened:
+      // compare with history/resolution/ai_engineer above, never re-send under a new key.
+      operations: operations.map((o) => ({ ledger_id: o._id, op: o.op,
+        outcome: o.state === 'pending' ? 'unknown' : o.state === 'done' ? 'applied' : 'rejected',
+        status: o.status ?? null, created_at: o.created_at, finished_at: o.finished_at ?? null })),
     };
   }
 
-  async function execute(op: Operation, staff: string, principal: string, key: string, ticket: db.ISupportee, body: any) {
+  async function execute(op: Operation, staff: string, principal: string, key: string, ticket: db.ISupportee, body: ActionRequest,
+    org: OrgRef) {
     const id = ticket.ticketId, version = body.version;
     const local = derivedUuid('ainok-ticket-op', principal, key);
     const board = (extra: Record<string, unknown>) => boardRequest(staff, { ...extra, id, version, key: local, actor: staffRef(staff) });
     if (op === 'note') {
-      if (typeof body.text !== 'string') deny(400, 'invalid request');
       return { message: ((await board({ op: 'note', text: body.text })) as { message: string }).message };
     }
     if (op === 'transfer') {
-      if (typeof body.target !== 'string') deny(400, 'invalid request');
       return { message: ((await board({ op: 'give', target: body.target })) as { message: string }).message };
     }
     if (version !== ticketVersion(ticket)) throw new WorkError('Заявка изменилась. Обновите контекст.');
     if (op === 'ai_handoff') {
       const policy = engineerPolicy();
       ai.requireEngineer(policy.enabled, 'feature_disabled');
-      ai.requireEngineer(Number.isSafeInteger(body.binding_version) && typeof body.binding_id === 'string', 'invalid_binding');
-      const entry = (await readCatalog(policy.scope)).entries.find((b) =>
-        b.binding_id === body.binding_id && b.binding_version === body.binding_version);
+      // Only this organization's configured references; another organization's resource looks unavailable.
+      ai.requireEngineer(aiAllowed(org, { binding_id: body.binding_id, binding_version: body.binding_version }), 'binding_unavailable');
+      const entry = (await readCatalog(policy.scope)).entries.find((b) => aiAllowed(org, b)
+        && b.binding_id === body.binding_id && b.binding_version === body.binding_version);
       ai.requireEngineer(entry, 'binding_unavailable');
       const binding = ai.validateBinding(entry);
       await requireCatalogBinding(policy.scope, binding);
@@ -193,21 +250,18 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       const current = (await store.read(id)).ai_engineer;
       const request_id = derivedUuid('ainok-ai-request', principal, key);
       const task_id = current ? current.task_id : derivedUuid('ainok-ai-task', principal, key);
-      let job = await store.submit(id, staff, binding, input, { task_id, request_id });
+      // The task carries its OrgRef: the bridge rechecks it against the ticket and staffAiBindings on every step.
+      let job = await store.submit(id, staff, binding, input, { task_id, request_id }, undefined, org);
       // Drain the ai.task_submitted audit outbox exactly as the bot worker does; the bridge only
       // hands out tasks without a pending projection. A failure here is left to the worker.
       try { job = (await store.repair(id)) ?? job; } catch { /* retried by the AI engineer worker */ }
       return { message: 'Задание передано ИИ-инженеру. Ответ клиенту не отправляется.', ai_engineer: aiView(job) };
     }
-    const fields = { base: body.base, cause: body.cause, actions: body.actions, check: body.check };
-    if (!Number.isSafeInteger(fields.base) || fields.base < 0 || [fields.cause, fields.actions, fields.check].some((v) => typeof v !== 'string'))
-      deny(400, 'invalid request');
+    const fields = { base: body.base as number, cause: body.cause as string, actions: body.actions as string, check: body.check as string };
     if (op === 'resolution_draft') {
       const t = await visibility.freshTicket(ticket);
       if (!(t && ['open', 'waiting_user'].includes(t.status) && t.assigned_to
         && team.canManageTicket(staff, t.assigned_to, t.routing?.team_id))) throw new WorkError('Заявка изменилась или недоступна.');
-      if (!fields.actions.trim() || fields.actions.length > 2000 || fields.cause.length > 1000 || fields.check.length > 1000)
-        throw new WorkError('Укажите выполненную работу до 2000 символов. Причина и проверка — до 1000 каждая.');
       const token = 'ainok:' + local;
       const saved = await db.saveClaimedResolution({ mode: 'record', ticketId: id, token, actor_id: staff, base_version: fields.base,
         cause: fields.cause.trim() || 'Не указана', actions: fields.actions.trim(), check: fields.check.trim() });
@@ -217,8 +271,7 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       await refreshStaffCard(id);
       return { message: 'Черновик решения сохранён. Клиенту не отправлялся.', resolution_version: mine.version };
     }
-    // close: an explicit human confirmation; the original ticket number and its full history are kept.
-    if (body.confirm !== true) deny(400, 'invalid request');
+    // close: confirm === true was enforced at the boundary; the original ticket number and history are kept.
     const message = await finishWork(staff, ticket, 'ainok:' + local, fields.actions, fields.base, fields.cause, fields.check,
       { notifyUser: false });
     await refreshStaffCard(id);
@@ -227,9 +280,9 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
 
   router.get(PATH, async (req: any, res: any) => {
     try {
-      const a = await authorize(req, 'tickets.context.read');
+      const a = await authorize(await authenticate(req), 'tickets.context.read');
       if (Object.keys(req.query).length || a.raw.length) deny(400, 'invalid request');
-      res.json(await context(a.staff, a.ticket, a.org));
+      res.json(await context(a.staff, a.ticket, a.org, a.principal));
     } catch (error) { respond(res, error); }
   });
 
@@ -237,46 +290,54 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     let ledgerKey: string | null = null;
     try {
       if (!PATH.exec(req.path) || PATH.exec(req.path)![3] !== 'actions' || Object.keys(req.query).length) deny(404, 'not found');
-      let body: any;
-      try { body = JSON.parse((Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)).toString('utf8')); } catch { body = null; }
-      const op = body?.op as Operation;
-      if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.prototype.hasOwnProperty.call(OPERATION_PERMISSIONS, op)) {
-        // Still authenticate before revealing request validation details.
-        await authorize(req, 'tickets.context.read');
-        deny(400, 'invalid request');
+      // 1. Authenticate the exact bytes. 2. Validate every field. Neither touches RBAC, the ledger or the ticket.
+      const auth = await authenticate(req);
+      let body: ActionRequest;
+      try { body = validateAction(JSON.parse(auth.raw.toString('utf8'))); }
+      catch (error) {
+        return res.status(400).json({ schema_version: 1, error: 'invalid_request',
+          field: error instanceof InvalidRequest ? error.field : 'body' });
       }
-      const a = await authorize(req, OPERATION_PERMISSIONS[op]);
-      const expected = ['op', 'idempotency_key', 'version', ...OPERATION_FIELDS[op]].sort().join('|');
-      if (Object.keys(body).sort().join('|') !== expected || typeof body.idempotency_key !== 'string'
-        || !KEY.test(body.idempotency_key) || typeof body.version !== 'string') deny(400, 'invalid request');
+      const op = body.op;
+      // 3. Authorize this exact operation now (also on every replay: current RBAC wins over stored results).
+      const a = await authorize(auth, OPERATION_PERMISSIONS[op]);
+      // 4. Ledger, then the effect.
       ledgerKey = digest([a.principal, body.idempotency_key]);
+      const ledger_id = ledgerKey;
       const requestDigest = digest([a.org, a.ticket.ticketId, body]);
       try {
         await AinokTicketOperation.create({ _id: ledgerKey, principal_ref: a.principal, org_id: a.org.id, ticket_id: a.ticket.ticketId,
           op, request_digest: requestDigest, state: 'pending', created_at: new Date() });
       } catch (err) {
-        if ((err as { code?: number }).code !== 11000) throw err;
-        const prior = await AinokTicketOperation.findById(ledgerKey).lean();
         ledgerKey = null;
+        if ((err as { code?: number }).code !== 11000) throw err;
+        const prior = await AinokTicketOperation.findById(ledger_id).lean();
         if (!prior || prior.request_digest !== requestDigest) return deny(409, 'idempotency_key_conflict');
-        // An outcome that was never recorded is UNKNOWN: report it, never repeat the effect.
-        if (prior.state === 'pending') deny(409, 'operation_outcome_unknown');
+        // An outcome that was never recorded is UNKNOWN: report it with its ledger id, never repeat the effect.
+        if (prior.state === 'pending') return res.status(409).json({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id });
+        // Deterministic: the recorded status and body, whatever the ticket looks like now.
         return res.status(prior.status || 200).json({ ...(prior.result as object), replayed: true });
       }
       let status = 200, result: Record<string, unknown>;
       try {
-        result = { schema_version: 1, op, ticket_id: a.ticket.ticketId, ...(await execute(op, a.staff, a.principal, body.idempotency_key, a.ticket, body)) };
+        result = { schema_version: 1, op, ticket_id: a.ticket.ticketId, ledger_id,
+          ...(await execute(op, a.staff, a.principal, body.idempotency_key, a.ticket, body, a.org)) };
       } catch (error) {
-        if (error instanceof WorkError) { status = 409; result = { schema_version: 1, error: 'conflict', message: error.message }; }
-        else if (error instanceof ai.EngineerError) { status = 409; result = { schema_version: 1, error: error.code }; }
-        else if (error instanceof GatewayError && error.status === 400) { status = 400; result = { schema_version: 1, error: error.code }; }
+        // Deterministic refusals of the delegated service (its own CAS/authority checks) are recorded exactly and
+        // replayed unchanged. close may refuse after saving its resolution version; card/history show that state.
+        if (error instanceof WorkError) { status = 409; result = { schema_version: 1, error: 'conflict', message: error.message, ledger_id }; }
+        else if (error instanceof ai.EngineerError) { status = 409; result = { schema_version: 1, error: error.code, ledger_id }; }
         else throw error;
       }
       await AinokTicketOperation.updateOne({ _id: ledgerKey, state: 'pending' },
         { $set: { state: status === 200 ? 'done' : 'rejected', status, result, finished_at: new Date() } });
       ledgerKey = null;
       return res.status(status).json(result);
-    } catch (error) { respond(res, error); }
+    } catch (error) {
+      // After the ledger write, any other failure leaves the effect uncertain: say so, keep the record pending.
+      if (ledgerKey) return res.status(503).json({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id: ledgerKey });
+      respond(res, error);
+    }
   });
   router.use((_req: any, res: any) => fail(res, 404, 'not found'));
   return router;

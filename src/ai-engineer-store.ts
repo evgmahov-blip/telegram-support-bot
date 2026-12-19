@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import type { OrgRef } from './organization-domain';
 import { randomUUID } from 'crypto';
 import { Supportee } from './db';
 import * as db from './db';
@@ -140,7 +141,7 @@ export class EngineerStore {
     return updated.ai_engineer;
   }
   async submit(ticketId: number, actor: string, binding: Binding, input: TaskInput,
-    ids?: { task_id: string; request_id: string }, fence?: AdmissionFence): Promise<EngineerTask> {
+    ids?: { task_id: string; request_id: string }, fence?: AdmissionFence, orgRef?: OrgRef): Promise<EngineerTask> {
     const ticket = await this.read(ticketId); this.access(ticket, actor);
     const previous = ticket.ai_engineer ?? null;
     const policy = this.policy();
@@ -148,7 +149,8 @@ export class EngineerStore {
       if (task.current(previous, ticket, policy)) {
         task.requireEngineer(previous.requested_by === actor
           && previous.input_digest === task.digest(task.snapshotInput(input.goal, input.history, input.feedback))
-          && task.digest(previous.binding) === task.digest(binding), 'request_conflict');
+          && task.digest(previous.binding) === task.digest(binding)
+          && task.digest(previous.org_ref ?? null) === task.digest(orgRef ?? null), 'request_conflict');
         return previous;
       }
       // A stale immutable request is never reusable. In canary mode, report a changed
@@ -178,7 +180,7 @@ export class EngineerStore {
       await this.persistence.archive(task.archiveSnapshot(previous), previous.continuation);
     }
     const nextIds = ids ?? (previous ? { task_id: previous.task_id, request_id: randomUUID() } : undefined);
-    const next = task.createTask(ticket, this.policy(), actor, binding, input, this.clock(), nextIds, (previous?.revision ?? 0) + 1);
+    const next = task.createTask(ticket, this.policy(), actor, binding, input, this.clock(), nextIds, (previous?.revision ?? 0) + 1, orgRef);
     return this.commit(ticket, previous, next, fence, true);
   }
   private async active(ticketId: number, requestId: string): Promise<{ ticket: EngineerTicket; job: EngineerTask }> {

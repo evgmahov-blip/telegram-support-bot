@@ -32,6 +32,7 @@ jest.mock('../../src/middleware', () => {
 });
 
 import cache from '../../src/cache';
+import * as ticketUi from '../../src/ticket-ui';
 import * as db from '../../src/db';
 import * as team from '../../src/team';
 import http from 'http';
@@ -43,7 +44,10 @@ import { EngineerWorker } from '../../src/ai-engineer-worker';
 import { AinokTicketOperation } from '../../src/ainok-ticket-gateway';
 
 const INSTANCE = 'support-it-1', AUDIENCE = 'ainok2-tickets', KEY_ID = 'k1', KEY = 'k'.repeat(48);
+// Owner-read channel of the same binding: must never be accepted for ticket operations.
+const OWNER = { audience: 'support-owner', keyId: 'owner-v1', key: 'o'.repeat(48) };
 const ORG_A = '3f0e7c9a-1b2c-4d3e-8f4a-5b6c7d8e9f01', ORG_B = '8a1d2e3f-4b5c-4d6e-9f70-8192a3b4c5d6';
+const ORG_C = '5b2c3d4e-6f70-4a81-9b2c-3d4e5f607182';
 const orgRef = (id: string) => ({ authority: 'support-bot', instance: INSTANCE, id });
 const principals: Record<string, string> = { 'ainok2:alice': STAFF.alice, 'ainok2:bob': STAFF.bob,
   'ainok2:carol': STAFF.carol, 'ainok2:dave': STAFF.dave, 'ainok2:sam': STAFF.sam };
@@ -53,8 +57,12 @@ const deniedPermissions: Record<string, string[]> = { 'ainok2:dave': ['tickets.c
 const nonces = new Set<string>();
 const authorizerCalls: Array<{ principal_ref: string; permission: string }> = [];
 (globalThis as any).__ainokTestBinding = {
-  sourceInstance: INSTANCE, audience: AUDIENCE, keys: { [KEY_ID]: KEY }, allowedKeyIds: [KEY_ID], cursorSecret: 'c'.repeat(48),
+  sourceInstance: INSTANCE, audience: OWNER.audience, keys: { [OWNER.keyId]: OWNER.key }, allowedKeyIds: [OWNER.keyId],
+  cursorSecret: 'c'.repeat(48),
+  staffWorkload: { audience: AUDIENCE, keys: { [KEY_ID]: KEY }, allowedKeyIds: [KEY_ID] },
   staffPrincipals: principals,
+  // Per-organization AI resources: exact references into the shared catalog. ORG_C has none.
+  staffAiBindings: { [ORG_A]: [{ binding_id: 'synthetic-host', binding_version: 1 }], [ORG_B]: [{ binding_id: 'org-b-host', binding_version: 1 }] },
   async consumeNonce(keyId: string, nonce: string) { const k = keyId + ':' + nonce; if (nonces.has(k)) return false; nonces.add(k); return true; },
   centralAuthorizer: { async authorize(input: { principal_ref: string; permission: string; requested_org?: { id: string } }) {
     authorizerCalls.push({ principal_ref: input.principal_ref, permission: input.permission });
@@ -77,14 +85,15 @@ function request(method: string, p: string, headers: Record<string, string>, bod
     req.on('error', reject); if (body !== undefined) req.write(body); req.end();
   });
 }
-function sign(method: string, p: string, body: string, actor: string, overrides: Record<string, string> = {}) {
+function sign(method: string, p: string, body: string, actor: string, overrides: Record<string, string> = {},
+  cred = { audience: AUDIENCE, keyId: KEY_ID, key: KEY }) {
   const timestamp = new Date().toISOString(), nonce = randomUUID().replace(/-/g, '');
   const bodyDigest = createHash('sha256').update(body).digest('hex');
-  const canonical = [method, p, '', actor, AUDIENCE, INSTANCE, timestamp, nonce, bodyDigest]
+  const canonical = [method, p, '', actor, cred.audience, INSTANCE, timestamp, nonce, bodyDigest]
     .map((v) => `${Buffer.byteLength(v)}:${v}`).join('\n');
-  const signature = createHmac('sha256', KEY).update(canonical).digest('base64url');
-  return { 'x-ainoc-key-id': KEY_ID, 'x-ainoc-timestamp': timestamp, 'x-ainoc-nonce': nonce, 'x-ainoc-actor': actor,
-    'x-ainoc-audience': AUDIENCE, 'x-ainoc-source-instance': INSTANCE, 'x-ainoc-signature': signature,
+  const signature = createHmac('sha256', cred.key).update(canonical).digest('base64url');
+  return { 'x-ainoc-key-id': cred.keyId, 'x-ainoc-timestamp': timestamp, 'x-ainoc-nonce': nonce, 'x-ainoc-actor': actor,
+    'x-ainoc-audience': cred.audience, 'x-ainoc-source-instance': INSTANCE, 'x-ainoc-signature': signature,
     'content-type': 'application/json', ...overrides };
 }
 async function call(actor: string, org: string, ticket: number, what: 'context' | 'actions', payload?: unknown,
@@ -257,6 +266,115 @@ describe('internal notes and colleague transfer: idempotency and races', () => {
   });
 });
 
+describe('separate staff workload channel', () => {
+  test('owner-read credentials cannot sign ticket operations; staff credentials cannot read the owner API', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const p = `/internal/v1/organizations/${ORG_A}/tickets/${id}/context`;
+    expect((await request('GET', p, sign('GET', p, '', 'ainok2:alice', {}, OWNER))).status).toBe(401);
+    const ownerPath = `/internal/v1/organizations/${ORG_A}`;
+    expect((await request('GET', ownerPath, sign('GET', ownerPath, '', 'ainok2:alice'))).status).toBe(401);
+    expect((await call('ainok2:alice', ORG_A, id, 'context')).status).toBe(200);
+  });
+});
+
+describe('request boundary: rejected before RBAC, ledger and effects', () => {
+  const bad: Array<[string, Record<string, unknown>, string]> = [
+    ['text number', { op: 'note', text: 42 }, 'text'],
+    ['text array', { op: 'note', text: ['x'] }, 'text'],
+    ['text blank', { op: 'note', text: '   ' }, 'text'],
+    ['text too long', { op: 'note', text: 'x'.repeat(2001) }, 'text'],
+    ['text control char', { op: 'note', text: 'a\u0007b' }, 'text'],
+    ['missing text', { op: 'note' }, 'text'],
+    ['extra field', { op: 'note', text: 'x', notify: true }, 'notify'],
+    ['target not a staff ref', { op: 'transfer', target: 'Bob' }, 'target'],
+    ['binding_version string', { op: 'ai_handoff', goal: 'g', binding_id: 'synthetic-host', binding_version: '1' }, 'binding_version'],
+    ['binding_version float', { op: 'ai_handoff', goal: 'g', binding_id: 'synthetic-host', binding_version: 1.5 }, 'binding_version'],
+    ['binding_version unsafe', { op: 'ai_handoff', goal: 'g', binding_id: 'synthetic-host', binding_version: 2 ** 53 }, 'binding_version'],
+    ['base negative', { op: 'resolution_draft', base: -1, cause: '', actions: 'a', check: '' }, 'base'],
+    ['base string', { op: 'resolution_draft', base: '0', cause: '', actions: 'a', check: '' }, 'base'],
+    ['cause null', { op: 'resolution_draft', base: 0, cause: null, actions: 'a', check: '' }, 'cause'],
+    ['actions blank', { op: 'resolution_draft', base: 0, cause: '', actions: ' ', check: '' }, 'actions'],
+    ['confirm "true"', { op: 'close', base: 0, cause: '', actions: 'a', check: '', confirm: 'true' }, 'confirm'],
+    ['confirm 1', { op: 'close', base: 0, cause: '', actions: 'a', check: '', confirm: 1 }, 'confirm'],
+    ['confirm missing', { op: 'close', base: 0, cause: '', actions: 'a', check: '' }, 'confirm'],
+    ['unknown op', { op: 'send_to_client', text: 'x' }, 'op'],
+    ['prototype op', { op: 'constructor' }, 'op'],
+  ];
+  test.each(bad)('%s → 400 with field, no central call, no ledger, no effect', async (_name, fields, field) => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const ctx = await context('ainok2:alice', ORG_A, id);
+    const calls = authorizerCalls.length, events = await db.AnalyticsEvent.countDocuments({ ticketId: id });
+    const r = await call('ainok2:alice', ORG_A, id, 'actions', { idempotency_key: randomUUID(), version: ctx.ticket.version, ...fields });
+    expect(r.status).toBe(400); expect(r.body).toEqual({ schema_version: 1, error: 'invalid_request', field });
+    expect(authorizerCalls.length).toBe(calls);
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(0);
+    expect(await db.InternalNote.countDocuments({ ticketId: id })).toBe(0);
+    expect(await db.TicketResolution.countDocuments({ ticketId: id })).toBe(0);
+    expect(await db.AnalyticsEvent.countDocuments({ ticketId: id })).toBe(events);
+    const t = await db.getTicketById(id, null);
+    expect([t!.status, t!.assigned_to, t!.ai_engineer ?? null]).toEqual(['open', STAFF.alice, null]);
+  });
+  test('malformed JSON, wrong idempotency key and version types are rejected the same way', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const ap = `/internal/v1/organizations/${ORG_A}/tickets/${id}/actions`;
+    expect((await request('POST', ap, sign('POST', ap, '{"op":', 'ainok2:alice'), '{"op":')).json.field).toBe('body');
+    for (const [k, v] of [['idempotency_key', 'not-a-uuid'], ['idempotency_key', 7], ['version', 7], ['version', '']] as const) {
+      const r = await call('ainok2:alice', ORG_A, id, 'actions', { op: 'note', idempotency_key: randomUUID(), version: 'v', text: 'x', [k]: v });
+      expect([r.status, r.body.field]).toEqual([400, k]);
+    }
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(0);
+  });
+  test('unauthenticated malformed requests get 401, not validation details', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const ap = `/internal/v1/organizations/${ORG_A}/tickets/${id}/actions`;
+    expect((await request('POST', ap, { 'content-type': 'application/json' }, '{"op":"note","text":1}')).status).toBe(401);
+  });
+});
+
+describe('replay stability: deterministic 409 and UNKNOWN', () => {
+  test('a deterministic 409 replays byte-identically even after the ticket changes again', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const stale = { op: 'note', idempotency_key: randomUUID(), version: 'stale-version', text: 'late note' };
+    const first = await call('ainok2:alice', ORG_A, id, 'actions', stale);
+    expect(first.status).toBe(409); expect(first.body.error).toBe('conflict');
+    const fresh = await context('ainok2:alice', ORG_A, id);
+    expect((await call('ainok2:alice', ORG_A, id, 'actions',
+      { op: 'note', idempotency_key: randomUUID(), version: fresh.ticket.version, text: 'other note' })).status).toBe(200);
+    const again = await call('ainok2:alice', ORG_A, id, 'actions', stale);
+    expect(again.status).toBe(409);
+    expect(again.body).toEqual({ ...first.body, replayed: true });
+    expect(await db.InternalNote.countDocuments({ ticketId: id, text: 'late note' })).toBe(0);
+    const ops = (await context('ainok2:alice', ORG_A, id)).operations;
+    expect(ops.find((o: any) => o.ledger_id === first.body.ledger_id)).toMatchObject({ op: 'note', outcome: 'rejected', status: 409 });
+  });
+
+  test('an uncertain effect is reported UNKNOWN, never repeated, and reconcilable from history and ledger', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const ctx = await context('ainok2:alice', ORG_A, id);
+    const note = { op: 'note', idempotency_key: randomUUID(), version: ctx.ticket.version, text: 'note before crash' };
+    // The note is persisted, then the post-write step fails: the caller cannot know whether it applied.
+    const spy = jest.spyOn(ticketUi, 'refreshStaffCard').mockRejectedValueOnce(new Error('synthetic post-write failure'));
+    let first;
+    try { first = await call('ainok2:alice', ORG_A, id, 'actions', note); } finally { spy.mockRestore(); }
+    expect(first.status).toBe(503);
+    expect(first.body).toEqual({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    // Same key: UNKNOWN again, no second write.
+    for (let i = 0; i < 2; i++) {
+      const replay = await call('ainok2:alice', ORG_A, id, 'actions', note);
+      expect(replay.status).toBe(409);
+      expect(replay.body).toEqual({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id: first.body.ledger_id });
+    }
+    expect(await db.InternalNote.countDocuments({ ticketId: id, text: 'note before crash' })).toBe(1);
+    // The authorized engineer sees both the exact ledger status and the actual effect in the ticket history.
+    const after = await context('ainok2:alice', ORG_A, id);
+    expect(after.operations.find((o: any) => o.ledger_id === first.body.ledger_id))
+      .toMatchObject({ op: 'note', outcome: 'unknown', status: null, finished_at: null });
+    expect(after.history.filter((h: any) => h.kind === 'note').map((h: any) => h.text)).toEqual(['note before crash']);
+    // Another principal never sees alice's ledger entries.
+    expect((await context('ainok2:sam', ORG_A, id)).operations).toEqual([]);
+  });
+});
+
 describe('AI engineer handoff, draft and close through the real bridge', () => {
   test('full path keeps the original number and history and never contacts the client', async () => {
     await publishCatalog(Date.now());
@@ -386,6 +504,97 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
       .rejects.toMatchObject({ code: expect.any(String) });
     expect((await db.getTicketById(id, null))!.assigned_to).toBe(STAFF.bob);
   });
+
+  test('revoked organization binding: the bridge withholds queued and in-flight work; number and history are kept', async () => {
+    await publishCatalog(Date.now() + 1);
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic revoke');
+    const ctx = await context('ainok2:alice', ORG_A, id);
+    expect((await call('ainok2:alice', ORG_A, id, 'actions', { op: 'ai_handoff', idempotency_key: randomUUID(),
+      version: ctx.ticket.version, goal: 'check', binding_id: 'synthetic-host', binding_version: 1 })).status).toBe(200);
+    const job = async () => (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+    expect((await job()).org_ref).toEqual(orgRef(ORG_A));
+    // The bridge reads the protected binding module on every step; mutate its staffAiBindings in place.
+    const live = (globalThis as any).__ainokTestBinding, granted = live.staffAiBindings;
+    const d = bridgeDependencies(), scope = 'it-support-scope';
+    const denied = { code: 'binding_unavailable' };
+    try {
+      // 1. Queued: the organization's entry is removed -> the job is not handed out (no facts collection).
+      live.staffAiBindings = { ...granted, [ORG_A]: [] };
+      expect(await executeBridge('claim-checks', { deployment_scope: scope, claim_id: randomUUID() }, d)).toMatchObject({ status: 'idle' });
+      expect(await job()).toMatchObject({ state: 'queued', collector: null });
+      // 2. Re-granted: legitimate progress up to a summarizer claim.
+      live.staffAiBindings = granted;
+      const claim = await executeBridge('claim-checks', { deployment_scope: scope, claim_id: randomUUID() }, d) as any;
+      expect(claim.task.ticket_id).toBe(id);
+      const now = Date.now();
+      await executeBridge('publish-checks', { deployment_scope: scope, ticket_id: id, request_id: claim.task.request_id,
+        claim_id: claim.claim_id, revision: 1, authority_digest: claim.task.authority_digest, policy_fingerprint: claim.task.policy_fingerprint,
+        result: { status: 'partial', facts: [{ ref: 'check-1', check_id: 'host-info-v1', observed_at: now,
+          values: { reachable: true, uptime_seconds: null } }], unknowns: [], completed_at: now, execution_allowed: false } }, d);
+      await new EngineerWorker().tick();
+      const claimId = randomUUID();
+      const sum = await executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v1', claim_id: claimId }, d) as any;
+      expect([sum.status, sum.task.ticket_id]).toEqual(['claimed', id]);
+      // 3. In flight: a new protected binding without this entry -> no heartbeat, no projection replay, no publication.
+      live.staffAiBindings = { [ORG_A]: [{ binding_id: 'other-host', binding_version: 1 }], [ORG_B]: granted[ORG_B] };
+      const binding = { deployment_scope: scope, protocol: 'support-conclusion-v1', ticket_id: id, request_id: sum.task.request_id,
+        claim_id: claimId, revision: 1, authority_digest: sum.task.authority_digest, policy_fingerprint: sum.task.policy_fingerprint,
+        snapshot_digest: sum.snapshot_digest };
+      const result = { summary: 'Host reachable.', verified_findings: [{ text: 'Host reachable', evidence_refs: ['check-1'] }],
+        hypotheses: [], unknowns: [], recommended_next_steps: [], customer_reply_draft: 'We are checking.' };
+      await expect(executeBridge('summarizer-status', binding, d)).rejects.toMatchObject(denied);
+      await expect(executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v1', claim_id: claimId }, d))
+        .rejects.toMatchObject(denied);
+      await expect(executeBridge('publish-conclusion', { ...binding, result }, d)).rejects.toMatchObject(denied);
+      // 4. Map unavailable (malformed protected binding): still fail closed.
+      live.staffAiBindings = 'unavailable';
+      await expect(executeBridge('publish-conclusion', { ...binding, result }, d)).rejects.toMatchObject(denied);
+      expect(await job()).toMatchObject({ state: 'summarizing', conclusion: null, summarizer_receipt: null });
+    } finally { live.staffAiBindings = granted; }
+    const final = await db.getTicketById(id, null);
+    expect([final!.ticketId, final!.status]).toEqual([id, 'open']);
+    expect((await db.getTicketTimelinePage(id, 0, 50, true)).map((e: any) => e.text)).toContain('synthetic revoke');
+    expect(sent.filter((m) => m.to === `client-${id}`)).toEqual([]);
+  });
+
+  test('AI resources are per organization: each sees only its own; a foreign or unmapped resource is refused, no task', async () => {
+    const now = Date.now();
+    await executeBridge('publish-catalog', { deployment_scope: 'it-support-scope', version: now + 2, generated_at: now,
+      expires_at: now + 240_000, entries: [
+        { binding_id: 'synthetic-host', binding_version: 1, display_label: 'Synthetic host', profile_id: 'host-info-v1' },
+        { binding_id: 'org-b-host', binding_version: 1, display_label: 'Org B host', profile_id: 'host-info-v1' }] },
+    bridgeDependencies());
+    const job = async (id: number) => (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer ?? null;
+    const handoff = (version: string, binding_id: string) =>
+      ({ op: 'ai_handoff', idempotency_key: randomUUID(), version, goal: 'check', binding_id, binding_version: 1 });
+    const a = await seedTicket(ORG_A, STAFF.alice, 'org A ai'), b = await seedTicket(ORG_B, STAFF.carol, 'org B ai');
+    const ctxA = await context('ainok2:alice', ORG_A, a), ctxB = await context('ainok2:carol', ORG_B, b);
+    expect(ctxA.ai_bindings).toEqual([{ binding_id: 'synthetic-host', binding_version: 1, display_label: 'Synthetic host' }]);
+    expect(ctxB.ai_bindings).toEqual([{ binding_id: 'org-b-host', binding_version: 1, display_label: 'Org B host' }]);
+    // A manually named resource of the other organization is refused exactly like a missing one; no task is created.
+    for (const r of [await call('ainok2:alice', ORG_A, a, 'actions', handoff(ctxA.ticket.version, 'org-b-host')),
+      await call('ainok2:carol', ORG_B, b, 'actions', handoff(ctxB.ticket.version, 'synthetic-host'))]) {
+      expect([r.status, r.body.error]).toEqual([409, 'binding_unavailable']);
+    }
+    expect([await job(a), await job(b)]).toEqual([null, null]);
+    // The organization's own resource works.
+    expect((await call('ainok2:carol', ORG_B, b, 'actions', handoff(ctxB.ticket.version, 'org-b-host'))).status).toBe(200);
+    expect((await job(b)).binding.binding_id).toBe('org-b-host');
+    // No explicit mapping: empty list and handoff fails closed; other operations keep working.
+    membership['ainok2:sam'] = [ORG_A, ORG_C];
+    try {
+      const c = await seedTicket(ORG_C, STAFF.sam, 'org C ai');
+      const ctxC = await context('ainok2:sam', ORG_C, c);
+      expect(ctxC.ai_bindings).toEqual([]);
+      const r = await call('ainok2:sam', ORG_C, c, 'actions', handoff(ctxC.ticket.version, 'synthetic-host'));
+      expect([r.status, r.body.error]).toEqual([409, 'binding_unavailable']);
+      expect(await job(c)).toBeNull();
+      expect((await call('ainok2:sam', ORG_C, c, 'actions',
+        { op: 'note', idempotency_key: randomUUID(), version: ctxC.ticket.version, text: 'internal note' })).status).toBe(200);
+      expect(sent.filter((m) => m.to === `client-${c}`)).toEqual([]);
+    } finally { membership['ainok2:sam'] = [ORG_A]; }
+    expect(sent.filter((m) => [`client-${a}`, `client-${b}`].includes(m.to))).toEqual([]);
+  });
 });
 
 function runPython(script: string, input: string, timeoutMs: number) {
@@ -402,6 +611,10 @@ function runPython(script: string, input: string, timeoutMs: number) {
 }
 
 // Cross-repository e2e: the real AINOK2 client (AINOK spikes/runtime/support_tickets.py) against this gateway.
+// AINOK_E2E_REQUIRED=1 (scripts/ainok-cross-repo-e2e.sh) turns a missing AINOK copy into a failure, not a skip.
+if (process.env.AINOK_E2E_REQUIRED === '1' && !process.env.AINOK_COPY) {
+  test('AINOK2 Python client e2e is required for this run', () => { throw new Error('AINOK_COPY is required'); });
+}
 (process.env.AINOK_COPY ? describe : describe.skip)('AINOK2 Python client against the live gateway', () => {
   test('signed context read, idempotent internal note and org isolation from the AINOK2 side', async () => {
     const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic e2e client text');

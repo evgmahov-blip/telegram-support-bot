@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'crypto';
+import type { OrgRef } from './organization-domain';
 
 // No I/O or tools here: this is the deterministic task contract and state machine.
 export const ACTIVE_TICKETS = ['open', 'waiting_user'] as const;
@@ -186,6 +187,8 @@ export interface EngineerTask {
   checks: CheckResult | null; conclusion: Conclusion | null; failure_code: string | null;
   projection_pending: Projection | null; continuation: Continuation | null;
   execution_allowed: false;
+  /** Set only for AINOK2 gateway tasks: the exact organization the task was admitted for. */
+  org_ref?: OrgRef;
 }
 export function authorized(policy: EngineerPolicy, ticket: TicketAuthority, actor: string): boolean {
   const role = policy.staff.find(member => member.telegram_id === actor)?.role;
@@ -209,7 +212,7 @@ export function projection(request: string, version: number, type: string, actor
 }
 export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, actor: string, binding: Binding,
   input: TaskInput, now: number, ids: { task_id: string; request_id: string } = { task_id: randomUUID(), request_id: randomUUID() },
-  revision = 1): EngineerTask {
+  revision = 1, orgRef?: OrgRef): EngineerTask {
   requireEngineer(authorized(policy, ticket, actor), 'not_authorized');
   requireEngineer(/^[a-z][a-z0-9-]{0,63}$/.test(policy.scope), 'invalid_scope');
   uuid(ids.task_id); uuid(ids.request_id);
@@ -224,7 +227,8 @@ export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, acto
     binding: validatedBinding }), 'canary_not_admitted');
   const expires = admission ? Math.min(now + REQUEST_MS, admission.expires_at) : now + REQUEST_MS;
   const authority = { ticket_id: ticket.ticketId, epoch: ticket.ai_epoch ?? 0, owner: ticket.assigned_to ?? null,
-    actor, binding: validatedBinding, request_id: ids.request_id, revision, policy: policyFingerprint(policy), expires_at: expires };
+    actor, binding: validatedBinding, request_id: ids.request_id, revision, policy: policyFingerprint(policy), expires_at: expires,
+    ...(orgRef ? { org_ref: orgRef } : {}) };
   return { schema: 'support-engineer-task-v1', scope: policy.scope, ...ids, ticket_id: ticket.ticketId,
     revision, version: 1, ticket_epoch: ticket.ai_epoch ?? 0, requested_by: actor,
     expected_owner: ticket.assigned_to ?? null, binding: validatedBinding, policy_fingerprint: policyFingerprint(policy),
@@ -233,7 +237,7 @@ export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, acto
     summarizer_snapshot_digest: null,
     checks: null, conclusion: null, failure_code: null, continuation: null, execution_allowed: false,
     collector_receipt: null, summarizer_receipt: null,
-    projection_pending: projection(ids.request_id, 1, 'ai.task_submitted', actor, now) };
+    projection_pending: projection(ids.request_id, 1, 'ai.task_submitted', actor, now), ...(orgRef ? { org_ref: orgRef } : {}) };
 }
 function ready(task: EngineerTask, now: number, computational = true): void {
   requireEngineer(!task.projection_pending, 'projection_pending');

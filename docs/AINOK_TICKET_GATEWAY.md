@@ -8,7 +8,7 @@ Disabled unless the trusted private binding module also exports `staffPrincipals
 
 - `GET  /internal/v1/organizations/{org}/tickets/{ticket}/context`: number `#T000042`, status, version, owner,
   last 30 timeline entries including internal notes, resolution versions, AI engineer state/conclusion,
-  catalog bindings and colleagues. `untrusted_content: true`: ticket, note and model text are data, never instructions.
+  the AI catalog bindings configured for this organization (see `staffAiBindings`) and colleagues. `untrusted_content: true`: ticket, note and model text are data, never instructions.
 - `POST .../actions` with exact `{op, idempotency_key (UUIDv4), version, ...fields}`:
 
 | op | central permission | fields | existing service |
@@ -21,6 +21,30 @@ Disabled unless the trusted private binding module also exports `staffPrincipals
 
 Reads use `tickets.context.read`.
 
+## Request order for `POST .../actions`
+
+1. **Authenticate:** an HMAC proof over the exact raw body. Failure → 401.
+2. **Validate:** `validateAction()` checks every field: exact key set, JSON type, length, safe integers,
+   `confirm === true`. Failure → `400 {error:"invalid_request", field}`. Nothing else happens on that path: no
+   central RBAC call, no ledger record, no ticket effect.
+
+   | field | rule |
+   |---|---|
+   | `idempotency_key` | UUIDv4 |
+   | `version` | 1–200 printable ASCII (the `context.ticket.version` stamp) |
+   | `text`, `goal` | string, 1–2000 non-blank, no control characters except tab/newline/CR |
+   | `actions` | same, 1–2000 |
+   | `cause`, `check` | string 0–1000 |
+   | `target` | 24 lowercase hex (`context.colleagues[].ref`) |
+   | `binding_id` | `^[a-z][a-z0-9_-]{0,63}$` |
+   | `binding_version` | safe integer ≥ 1 |
+   | `base` | integer 0–1 000 000 |
+   | `confirm` | literal `true` |
+
+   These are the limits the delegated services already enforce, so legitimate requests are unchanged.
+3. **Authorize** this operation (see below).
+4. **Ledger record, then the effect.**
+
 ## Checks on every request, including replays
 
 1. HMAC workload proof over method, full path, actor, audience, source instance, timestamp, single-use nonce and
@@ -30,7 +54,52 @@ Reads use `tickets.context.read`.
 4. The ticket's `organization_ref` equals the path organization. A foreign or missing ticket returns 404.
 5. Existing bot authority: `canViewTicket`, `canManageTicket`, version stamp, CAS and AI engineer authority/epoch.
 
-## Idempotency
+## AI engineer stages and the audit outbox
+
+Every AI task transition (`ai.task_submitted`, `ai.checks_completed`, `ai.conclusion_created`, ...) first stores
+`projection_pending`. The bridge hands out collector/summarizer work only when it is null. The standard
+`EngineerWorker.tick()` (`src/ai-engineer-worker.ts`, scheduled by `index.ts`) flushes it through
+`EngineerStore.repair()`: append the audit event, acknowledge, invalidate stale work. The gateway flushes its own
+`submit` immediately. Later stages wait for the worker tick, as in production. The Mongo suite runs the real
+`tick()` between stages.
+
+## Binding (trusted private module, `organization_private_runtime_module`)
+
+`PrivateOrganizationRuntimeBinding` takes two optional additions; the gateway is enabled only when both are present:
+- `staffWorkload: {audience, keys, allowedKeyIds}` — a **separate** HMAC channel.
+  `staffTicketVerifierConfig()` refuses a shared audience, a shared key ID, or key bytes reused from the owner-read
+  keys or the cursor secret. Owner-read credentials therefore never sign ticket operations, and the reverse holds too.
+- `staffPrincipals: {"<AINOK2 principal_ref>": "<registered staff telegram_id>"}` — server-owned. A request or
+  the model never chooses a principal or staff member.
+- Optional `staffAiBindings: {"<org UUID>": [{"binding_id", "binding_version"}]}` — per-organization AI resources.
+  These are exact references into the one existing AI catalog, not a second catalog, model, orchestrator or RBAC.
+  - Keys are organization UUIDs of this `sourceInstance`. Each key is bound at startup to the exact OrgRef
+    `{authority: "support-bot", instance: sourceInstance, id}` and compared with the request's OrgRef.
+  - `context.ai_bindings` shows only catalog entries listed for that organization.
+  - `ai_handoff` is refused before any task is created unless the exact `binding_id`/`binding_version` is listed for
+    the organization. The refusal is `409 binding_unavailable`, the same as a missing entry, so another
+    organization's resources are not disclosed.
+  - Without a map, or for an organization that is not listed, the list is empty and handoff fails closed. All other
+    operations are unchanged.
+  - A malformed map disables only the ticket paths.
+  - Tasks created through this gateway carry `ai_engineer.org_ref` (also part of `authority_digest`). The bridge
+    rechecks the scope on every step where it rechecks the catalog binding: claim-checks, request-status,
+    publish/cancel-checks, claim-summarizer, summarizer-status, publish-/fail-conclusion. It reads `staffAiBindings`
+    fresh from the protected binding module. A scoped task fails closed with `binding_unavailable` if the ticket's
+    `organization_ref` is no longer that exact OrgRef, the map no longer lists the exact binding, or the map cannot
+    be loaded.
+  - Exact replays of an already accepted publish/fail receipt still return only the status (no data, no new
+    effect).
+  - Telegram tasks have no `org_ref` and keep their behavior.
+
+A missing or invalid staff part disables only the ticket paths (503); owner-read keeps working. Nonces use the
+binding's `consumeNonce`, and authorization uses the binding's existing `centralAuthorizer` (one ACL source). The
+production module is AINOK `deploy/organization-private.cjs`. It reads the optional protected files
+`support-staff-hmac` and `staff-principals.json` (both or neither) and exports audience `ainok2-tickets`, key
+`staff-v1`. The optional protected file `staff-ai-bindings.json` (only together with the staff channel) becomes
+`staffAiBindings`.
+
+## Outcomes, idempotency and UNKNOWN
 
 `ainok_ticket_operations` stores one record per `(principal, key)`, with `_id` unique:
 - Same key and same body: returns the recorded result with `replayed: true`.
@@ -39,6 +108,22 @@ Reads use `tickets.context.read`.
   re-send under a new key.
 
 Current RBAC is evaluated before the ledger. A principal that lost access gets no stored result.
+
+| Outcome | First response | Replay with the same key | `context.operations[].outcome` |
+|---|---|---|---|
+| applied | 200 + result + `ledger_id` | the same 200 body + `replayed: true` | `applied` |
+| deterministic refusal (stale version, CAS, AI authority) | 409 + `message`/code + `ledger_id` | the same 409 body + `replayed: true`, even after the ticket changed again | `rejected` |
+| uncertain (failure after the ledger record, e.g. lost post-write step) | `503 {error:"operation_outcome_unknown", ledger_id}` | `409 {error:"operation_outcome_unknown", ledger_id}`; the effect is **never** executed again | `unknown` |
+
+A missing response is not proof that nothing happened. An authorized engineer reconciles `unknown` with the same
+`context`:
+- `operations` lists only the caller's own records for this ticket in this organization (`org_id` filter):
+  `ledger_id`, `op`, `outcome`, `status`, times;
+- `history`, `resolution` and `ai_engineer` show what actually happened.
+
+If the effect is absent, the engineer may start a **new** intent with a new key. If it is present, nothing is
+needed. Known partial case: `close` can refuse after saving its resolution version, when the close CAS finds the
+ticket changed. The 409 is recorded and the card shows that resolution version.
 
 ## Never done here
 
@@ -50,6 +135,12 @@ history to the model would need a separately reviewed protocol version.
 ## Tests
 
 - `npm test` includes `test/ainok-ticket-contract.test.ts`: a shared signed vector with AINOK, no database.
+- `npm test` also includes `test/ainok-ticket-boundary.test.ts`: the boundary and staff-binding separation rules.
+  The shared vector now carries `boundary_cases` checked by both repositories.
+- `scripts/ainok-cross-repo-e2e.sh <ainok> <bot-sha> <ainok-sha> <receipt.json>`: the joint exact-SHA run. It
+  checks clean checkouts, the identical vector, `test:mongo` with the Python e2e **required**
+  (`AINOK_E2E_REQUIRED=1`), and the AINOK client/binding tests. It writes a receipt and uses no credentials.
 - `npm run test:mongo` runs the real MongoDB suite `test/mongo/*.mongo.test.ts`. It needs either `TASK_MONGO_URL` or
-  `MONGOD_BIN` + `MONGO_TEST_ROOT`. Set `AINOK_COPY` to also drive the AINOK2 Python client end to end.
+  `MONGOD_BIN` + `MONGO_TEST_ROOT`. Set `AINOK_COPY` to also drive the AINOK2 Python client end to end
+  (async child process; the test server shares the Jest event loop).
   CI job: `mongo-integration`.

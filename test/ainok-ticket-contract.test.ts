@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { createHash } from 'crypto';
 import { createHmacWorkloadVerifier } from '../src/organization-auth';
-import { OPERATION_FIELDS, OPERATION_PERMISSIONS, PATH } from '../src/ainok-ticket-gateway';
+import { InvalidRequest, OPERATION_FIELDS, OPERATION_PERMISSIONS, PATH, validateAction } from '../src/ainok-ticket-gateway';
 
 const raw = fs.readFileSync(path.join(__dirname, 'fixtures/support-ticket-gateway-v1.json'));
 const v = JSON.parse(raw.toString('utf8'));
@@ -25,7 +25,7 @@ function verifier() {
 describe('AINOK2 ticket gateway contract v1', () => {
   test('fixture digest is pinned', () => {
     expect(createHash('sha256').update(raw).digest('hex'))
-      .toBe('fc0734f369edc82d5f7fd4608e38784a6d5742bb52f2734d97d91630957a80d6');
+      .toBe('e728bd3cf8b3407f0db96377ffcdcd02f1f3329ed6e89ef71b894118a99a2e57');
     expect(v.schema).toBe('support-ticket-gateway-v1');
   });
 
@@ -56,5 +56,14 @@ describe('AINOK2 ticket gateway contract v1', () => {
     expect(bot).toEqual(v.operations);
     const body = JSON.parse(v.body);
     expect(Object.keys(body).sort()).toEqual(['idempotency_key', 'op', 'version', ...v.operations[body.op].fields].sort());
+  });
+
+  test('shared boundary cases: the bot accepts and rejects exactly like the AINOK2 client', () => {
+    expect(v.boundary_cases.length).toBeGreaterThan(10);
+    for (const c of v.boundary_cases) {
+      let field: string | null = null;
+      try { validateAction(c.body); } catch (e) { field = (e as InvalidRequest).field; }
+      expect({ op: c.body.op, field }).toEqual({ op: c.body.op, field: c.field });
+    }
   });
 });
