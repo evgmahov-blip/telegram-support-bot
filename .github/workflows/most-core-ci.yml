@@ -154,7 +154,7 @@ jobs:
       # Configuration checks need no native addons or image build.
       - run: npm ci --ignore-scripts
       - name: Validate deployment configuration and preserved regressions
-        run: npm test -- test/vm3902-packaging.test.ts test/logger-readonly.test.ts
+        run: npm test -- test/vm3902-packaging.test.ts test/vm3902-app-rollout.test.ts test/logger-readonly.test.ts
 
   docker-validation:
     runs-on: ubuntu-latest

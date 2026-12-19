@@ -1,0 +1,221 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import * as YAML from 'yaml';
+const rollout = require('../deploy/vm3902/app-rollout.cjs');
+const {validateManifest, effectiveMounts, verifyModels, verifyImages, verifyContainer, verifyUnit, verifyEnvironment,
+  renderDropIn, LAYER, IMAGE_ENV} = rollout;
+
+const root = path.resolve(__dirname, '..');
+const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
+const example = (): any => JSON.parse(read('deploy/vm3902/app-rollout.manifest.example.json'));
+
+/**
+ * Synthetic stand-in for the live effective chain (base + runtime + development + gateway + board + workspace),
+ * rendered as `docker compose config --format json` would. Built from the real repository overlays where they exist.
+ */
+function liveModel(m: any): any {
+  const base = YAML.parse(read('deploy/vm3902/compose.yaml'));
+  const dev = YAML.parse(read('deploy/vm3902/compose.development.yaml'));
+  const board = YAML.parse(read('deploy/vm3902/compose.board.yaml'));
+  const bot = base.services.supportbot;
+  const [config, orgModule, workspace, nonce, , cert] = m.mounts;
+  bot.image = m.current_image.ref;
+  bot.volumes = [config, orgModule, workspace, nonce, cert].map((x: any) => ({
+    type: 'bind', source: x.source, target: x.target, ...(x.read_only ? {read_only: true} : {}), bind: {create_host_path: false}}));
+  bot.environment = {...bot.environment, MONGO_URI: 'mongodb://synthetic:never-printed@mongodb:27017/support',
+    ...dev.services.supportbot.environment, ...board.services.supportbot.environment,
+    SUPPORT_DEV_AOR_ORIGIN: m.environment.SUPPORT_DEV_AOR_ORIGIN, SUPPORT_BOARD_ORIGIN: m.environment.SUPPORT_BOARD_ORIGIN};
+  bot.secrets = [{source: 'support_development'}];
+  bot.ports = [{mode: 'ingress', host_ip: '127.0.0.1', target: 8080, published: '8080', protocol: 'tcp'},
+    {mode: 'ingress', host_ip: '127.0.0.1', target: 8081, published: '8081', protocol: 'tcp'}];
+  return {name: m.project, services: base.services, networks: base.networks, volumes: base.volumes,
+    secrets: {support_development: {name: 'most-support-bot_support_development', file: m.mounts[4].source}}};
+}
+
+/** Fake docker: applies the REAL compose.app-image.yaml (with :? interpolation) when it is in the --file chain. */
+function fakeDocker(m: any, opts: {mutate?: (model: any) => void; ids?: Record<string, string>; container?: any; ps?: string} = {}) {
+  const calls: string[][] = [];
+  const docker = (args: string[], env: Record<string, string>) => {
+    calls.push(args);
+    if (args[0] === 'image') return (opts.ids ?? {[m.current_image.ref]: m.current_image.id, [m.candidate_image.ref]: m.candidate_image.id})[args[args.length - 1]] ?? '';
+    if (args[0] === 'ps') return opts.ps ?? 'abc123\n';
+    if (args[0] === 'inspect') return JSON.stringify([opts.container]);
+    expect(args.slice(-3)).toEqual(['config', '--format', 'json']);
+    const model = liveModel(m);
+    const files = args.filter((_a, i) => args[i - 1] === '--file');
+    if (files.includes(LAYER)) {
+      const layer = YAML.parse(read(LAYER));
+      for (const [name, svc] of Object.entries<any>(layer.services)) {
+        const image = String(svc.image).replace(/\$\{(\w+):\?[^}]*\}/, (_x, k) => {
+          if (!env[k]) throw new Error('required variable missing');
+          return env[k];
+        });
+        model.services[name] = {...model.services[name], image};
+      }
+      opts.mutate?.(model);
+    }
+    return JSON.stringify(model);
+  };
+  return {docker, calls};
+}
+
+describe('VM3902 app-only rollout layer', () => {
+  test('the layer changes only the supportbot image and fails closed without the drop-in variable', () => {
+    const layer = YAML.parse(read(LAYER));
+    expect(layer).toEqual({services: {supportbot: {image: expect.stringMatching(/^\$\{SUPPORTBOT_APP_IMAGE:\?/)}}});
+    const m = validateManifest(example());
+    expect(() => fakeDocker(m).docker([...m.compose_global_args, '--file', LAYER, 'config', '--format', 'json'], {})).toThrow('required variable');
+  });
+
+  test('default mode is untouched: base unit and checker keep the one-mount contract', () => {
+    const unit = read('deploy/vm3902/most-support-bot.service');
+    expect(unit).toContain('--file deploy/vm3902/compose.yaml up --abort-on-container-failure');
+    expect(unit).not.toContain('app-image');
+    const {validate} = require('../deploy/vm3902/check-runtime.cjs');
+    expect(validate.length).toBe(2);
+  });
+
+  test('proves that the full live chain differs only in the image; all six mounts preserved', () => {
+    const m = validateManifest(example());
+    const {docker, calls} = fakeDocker(m);
+    expect(verifyModels(m, docker)).toEqual({diff: ['services.supportbot.image']});
+    // Exactly the live chain, then the same chain plus one --file layer. No other argument changes.
+    expect(calls[0]).toEqual([...m.compose_global_args, 'config', '--format', 'json']);
+    expect(calls[1]).toEqual([...m.compose_global_args, '--file', LAYER, 'config', '--format', 'json']);
+    expect(effectiveMounts(liveModel(m), 'supportbot')).toHaveLength(6);
+  });
+
+  test.each([
+    ['new published port', (x: any) => x.services.supportbot.ports.push({host_ip: '0.0.0.0', target: 18444, published: '18444'})],
+    ['new mount', (x: any) => x.services.supportbot.volumes.push({type: 'bind', source: '/srv/x', target: '/srv/x'})],
+    ['dropped overlay mount', (x: any) => x.services.supportbot.volumes.splice(1, 1)],
+    ['RO mount turned RW', (x: any) => { delete x.services.supportbot.volumes[1].read_only; }],
+    ['changed environment', (x: any) => { x.services.supportbot.environment.SUPPORT_BOARD_ORIGIN = 'https://x.invalid'; }],
+    ['new password-like env', (x: any) => { x.services.supportbot.environment.EXTRA_PASSWORD = 'p'; }],
+    ['changed Mongo service', (x: any) => { x.services.mongodb.image = 'mongo:9'; }],
+    ['new network', (x: any) => { x.services.supportbot.networks.public = {}; }],
+    ['changed secret source', (x: any) => { x.secrets.support_development.file = '/srv/other'; }],
+    ['changed command', (x: any) => { x.services.supportbot.command = ['node', 'other.js']; }],
+    ['dropped dev secret', (x: any) => { delete x.services.supportbot.secrets; }],
+  ])('rejects any difference besides the image: %s', (_name, mutate) => {
+    const m = validateManifest(example());
+    expect(() => verifyModels(m, fakeDocker(m, {mutate}).docker)).toThrow(/unexpected rendered differences/);
+  });
+
+  test('error text names key paths only, never rendered values', () => {
+    const m = validateManifest(example());
+    try {
+      verifyModels(m, fakeDocker(m, {mutate: x => { x.services.supportbot.environment.MONGO_URI = 'mongodb://u:leak@h/db'; }}).docker);
+      throw new Error('not reached');
+    } catch (e: any) {
+      expect(e.message).toBe('unexpected rendered differences: services.supportbot.image, services.supportbot.environment.MONGO_URI');
+      expect(e.message).not.toContain('leak');
+    }
+  });
+
+  test('rejects a manifest whose mounts or original image do not match the live chain', () => {
+    const m = example();
+    m.mounts[3].read_only = true;
+    expect(() => verifyModels(validateManifest(m), fakeDocker(example()).docker)).toThrow('mounts differ');
+    const n = validateManifest(example());
+    const {docker} = fakeDocker({...n, current_image: {...n.current_image, ref: 'most-support-bot:other'}});
+    expect(() => verifyModels(n, docker)).toThrow('original image');
+  });
+
+  test('pins both the candidate and the rollback image by id', () => {
+    const m = validateManifest(example());
+    expect(() => verifyImages(m, fakeDocker(m).docker)).not.toThrow();
+    for (const ids of [
+      {[m.current_image.ref]: m.current_image.id},                                          // rollback image present, candidate missing
+      {[m.candidate_image.ref]: m.candidate_image.id},                                      // rollback image gone
+      {[m.current_image.ref]: m.current_image.id, [m.candidate_image.ref]: 'sha256:' + '3'.repeat(64)}, // retagged
+    ]) expect(() => verifyImages(m, fakeDocker(m, {ids}).docker)).toThrow('pinned image id');
+  });
+
+  test('manifest validation refuses unsafe or ambiguous input', () => {
+    const cases: Array<(m: any) => void> = [
+      m => { m.schema = 'v0'; },
+      m => { m.compose_global_args.push('--file', LAYER); },
+      m => { m.compose_global_args.push('-f', 'x.yaml'); },
+      m => { m.compose_global_args.push('--file'); },
+      m => { m.compose_global_args[1] = 'other'; },
+      m => { m.compose_global_args.push('--file', 'a b.yaml'); },
+      m => { m.compose_global_args.push('--file', '$HOME/x.yaml'); },
+      m => { m.compose_global_args.push('--file', '%h/x.yaml'); },
+      m => { m.up_args = ['up', '--abort-on-container-failure']; },
+      m => { m.up_args = ['up', '--no-build', '--abort-on-container-failure']; },
+      m => { m.stop_args = ['down']; },
+      m => { m.candidate_image = {...m.current_image}; },
+      m => { m.candidate_image.id = 'sha256:short'; },
+      m => { m.candidate_image.ref = 'Bad Ref'; },
+      m => { m.candidate_image.source_revision = 'abc'; },
+      m => { m.mounts.push({...m.mounts[0]}); },
+      m => { m.mounts[0].source = 'relative'; },
+      m => { m.mounts[0].read_only = 'no'; },
+      m => { m.environment.MONGO_URI = 'x'; },
+      m => { m.environment.MONGO_ROOT_PASSWORD = 'x'; },
+      m => { m.environment[IMAGE_ENV] = 'x'; },
+      m => { m.environment.X = 'has space'; },
+      m => { m.working_directory = 'relative'; },
+      m => { m.docker_bin = 'docker'; },
+    ];
+    expect(() => validateManifest(example())).not.toThrow();
+    for (const mutate of cases) {
+      const m = example();
+      mutate(m);
+      expect(() => validateManifest(m)).toThrow('manifest:');
+    }
+  });
+
+  test('renders an additive drop-in: live ExecStart plus exactly one --file layer; ExecStartPre only appended', () => {
+    const m = validateManifest(example());
+    const text = renderDropIn(m, '/srv/example/app-rollout.json');
+    const exec = text.split('\n').filter((l: string) => /^(Exec|Environment)/.test(l));
+    const chain = m.compose_global_args.join(' ');
+    expect(exec).toEqual([
+      `Environment=SUPPORTBOT_APP_IMAGE=${m.candidate_image.ref}`,
+      'ExecStartPre=/usr/bin/node deploy/vm3902/app-rollout.cjs verify /srv/example/app-rollout.json',
+      'ExecStart=',
+      `ExecStart=/usr/bin/docker compose ${chain} --file ${LAYER} up --no-build --no-deps --abort-on-container-failure`,
+      'ExecStop=',
+      `ExecStop=/usr/bin/docker compose ${chain} --file ${LAYER} stop`,
+    ]);
+    expect(text).not.toMatch(/^ExecStartPre=$/m); // existing pre-start checks are never reset
+    expect(() => renderDropIn(m, 'relative.json')).toThrow('absolute');
+  });
+
+  test('check-unit compares systemctl show output to the exact live or candidate command', () => {
+    const m = validateManifest(example());
+    const show = (argv: string) => `{ path=/usr/bin/docker ; argv[]=${argv} ; ignore_errors=no ; start_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`;
+    const live = `/usr/bin/docker compose ${m.compose_global_args.join(' ')} ${m.up_args.join(' ')}`;
+    const cand = `/usr/bin/docker compose ${m.compose_global_args.join(' ')} --file ${LAYER} ${m.up_args.join(' ')}`;
+    expect(() => verifyUnit(m, show(live), 'current')).not.toThrow();
+    expect(() => verifyUnit(m, show(cand), 'candidate')).not.toThrow();
+    expect(() => verifyUnit(m, show(live), 'candidate')).toThrow('ExecStart differs');
+    expect(() => verifyUnit(m, show(cand), 'current')).toThrow('ExecStart differs');
+    expect(() => verifyUnit(m, show(live.replace(' --no-deps', '')), 'current')).toThrow('ExecStart differs');
+    expect(() => verifyUnit(m, show(live) + show(live), 'current')).toThrow('exactly one');
+  });
+
+  test('ExecStartPre verify requires the unit environment to equal the manifest', () => {
+    const m = validateManifest(example());
+    const env = {...m.environment, [IMAGE_ENV]: m.candidate_image.ref};
+    expect(() => verifyEnvironment(m, env)).not.toThrow();
+    expect(() => verifyEnvironment(m, {...env, [IMAGE_ENV]: m.current_image.ref})).toThrow('drop-in image');
+    expect(() => verifyEnvironment(m, {...env, SUPPORT_BOARD_ORIGIN: 'https://other.invalid'})).toThrow('unit environment');
+  });
+
+  test('postcheck inspects one running container for image id and exact mounts (read-only)', () => {
+    const m = validateManifest(example());
+    const container = (image: string, mounts = m.mounts) => ({Image: image,
+      Mounts: mounts.map((x: any) => ({Type: x.type, Source: x.source, Destination: x.target, RW: !x.read_only}))});
+    expect(() => verifyContainer(m, fakeDocker(m, {container: container(m.candidate_image.id)}).docker, 'candidate')).not.toThrow();
+    expect(() => verifyContainer(m, fakeDocker(m, {container: container(m.current_image.id)}).docker, 'current')).not.toThrow();
+    expect(() => verifyContainer(m, fakeDocker(m, {container: container(m.current_image.id)}).docker, 'candidate')).toThrow('image id');
+    expect(() => verifyContainer(m, fakeDocker(m, {container: container(m.candidate_image.id, m.mounts.slice(1))}).docker, 'candidate')).toThrow('mounts');
+    expect(() => verifyContainer(m, fakeDocker(m, {ps: 'a\nb\n', container: container(m.candidate_image.id)}).docker, 'candidate')).toThrow('exactly one');
+    const {calls, docker} = fakeDocker(m, {container: container(m.candidate_image.id)});
+    verifyContainer(m, docker, 'candidate');
+    expect(calls.map(c => c[0])).toEqual(['ps', 'inspect']); // no start/stop/up/rm
+  });
+});

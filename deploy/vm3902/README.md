@@ -15,6 +15,8 @@ This directory is a reviewed-candidate input for the owner-authorized replacemen
 
 The root filesystem remains read-only. Only the private configuration directory is writable by UID/GID 1000:1000; it contains YAML, sibling locks/temporary files, and the existing optional redacted debug log. See `PERSISTENCE.md` for migration and acceptance gates.
 
+An already running VM3902 stack with additional overlays is upgraded image-only through `APP_ROLLOUT.md` (`compose.app-image.yaml`, `app-rollout.cjs`, operator manifest). That procedure keeps the live Compose chain, drop-ins and mounts unchanged and does not replace this candidate stack.
+
 ## Candidate validation (synthetic services only)
 
 Configuration and Docker validation are separate jobs in `most-core-ci.yml`.
