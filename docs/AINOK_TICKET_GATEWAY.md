@@ -121,6 +121,27 @@ A missing response is not proof that nothing happened. An authorized engineer re
   `ledger_id`, `op`, `outcome`, `status`, times;
 - `history`, `resolution` and `ai_engineer` show what actually happened.
 
+Bounded status recovery for `unknown` uses only an immutable receipt written under the operation's own derived key:
+
+| op | receipt |
+|---|---|
+| `note` | Internal-note `delivery_key` |
+| `resolution_draft` | Resolution version with this intent token |
+| `close` | That closure version **and** `closure_resolution_version` equal to it |
+| `ai_handoff` | The derived AI `request_id` |
+
+`transfer` has no such receipt and stays `unknown`.
+
+- With a proving receipt, a replay with the same key returns `200 {replayed: true, recovered: true, receipt}`.
+- `context.operations[]` shows `outcome: applied, recovered: true, receipt`.
+- Nothing is re-executed. The ledger record stays `pending`: there is no forced marking and no background job.
+- Without proof the answer stays `operation_outcome_unknown`, and the ticket history remains visible. This is a
+  deliberate safety rule.
+
+A refused `close` (`409 conflict`) carries `resolution_saved`. It is either
+`{resolution_version, closure: true, intent_token}`, when its version was already saved under this exact intent token
+(the version is kept; the ticket is not closed), or `null` for a pure refusal.
+
 If the effect is absent, the engineer may start a **new** intent with a new key. If it is present, nothing is
 needed. Known partial case: `close` can refuse after saving its resolution version, when the close CAS finds the
 ticket changed. The 409 is recorded and the card shows that resolution version.

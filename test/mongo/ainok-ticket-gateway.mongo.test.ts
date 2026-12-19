@@ -33,6 +33,7 @@ jest.mock('../../src/middleware', () => {
 
 import cache from '../../src/cache';
 import * as ticketUi from '../../src/ticket-ui';
+import * as ticketState from '../../src/ticket-state';
 import * as db from '../../src/db';
 import * as team from '../../src/team';
 import http from 'http';
@@ -348,7 +349,7 @@ describe('replay stability: deterministic 409 and UNKNOWN', () => {
     expect(ops.find((o: any) => o.ledger_id === first.body.ledger_id)).toMatchObject({ op: 'note', outcome: 'rejected', status: 409 });
   });
 
-  test('an uncertain effect is reported UNKNOWN, never repeated, and reconcilable from history and ledger', async () => {
+  test('an uncertain note is recovered only from its own immutable receipt; it is never repeated', async () => {
     const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
     const ctx = await context('ainok2:alice', ORG_A, id);
     const note = { op: 'note', idempotency_key: randomUUID(), version: ctx.ticket.version, text: 'note before crash' };
@@ -358,20 +359,76 @@ describe('replay stability: deterministic 409 and UNKNOWN', () => {
     try { first = await call('ainok2:alice', ORG_A, id, 'actions', note); } finally { spy.mockRestore(); }
     expect(first.status).toBe(503);
     expect(first.body).toEqual({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id: expect.stringMatching(/^[0-9a-f]{64}$/) });
-    // Same key: UNKNOWN again, no second write.
+    // Same key: the note's delivery receipt for exactly this derived key proves it applied; no second write.
     for (let i = 0; i < 2; i++) {
       const replay = await call('ainok2:alice', ORG_A, id, 'actions', note);
-      expect(replay.status).toBe(409);
-      expect(replay.body).toEqual({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id: first.body.ledger_id });
+      expect([replay.status, replay.body]).toEqual([200, { schema_version: 1, op: 'note', ticket_id: id, ledger_id: first.body.ledger_id,
+        replayed: true, recovered: true, receipt: { kind: 'internal_note', applied: true } }]);
     }
     expect(await db.InternalNote.countDocuments({ ticketId: id, text: 'note before crash' })).toBe(1);
-    // The authorized engineer sees both the exact ledger status and the actual effect in the ticket history.
+    // The ledger record itself stays pending (no forced marking); the read derives the same receipt.
+    expect(await AinokTicketOperation.countDocuments({ _id: first.body.ledger_id, state: 'pending' })).toBe(1);
     const after = await context('ainok2:alice', ORG_A, id);
     expect(after.operations.find((o: any) => o.ledger_id === first.body.ledger_id))
-      .toMatchObject({ op: 'note', outcome: 'unknown', status: null, finished_at: null });
+      .toMatchObject({ op: 'note', outcome: 'applied', recovered: true, receipt: { kind: 'internal_note' }, status: null, finished_at: null });
     expect(after.history.filter((h: any) => h.kind === 'note').map((h: any) => h.text)).toEqual(['note before crash']);
     // Another principal never sees alice's ledger entries.
     expect((await context('ainok2:sam', ORG_A, id)).operations).toEqual([]);
+  });
+
+  test('without a receipt of its own key the outcome stays UNKNOWN and nothing is re-executed', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const ctx = await context('ainok2:alice', ORG_A, id);
+    const draft = { op: 'resolution_draft', idempotency_key: randomUUID(), version: ctx.ticket.version, base: 0,
+      cause: 'c', actions: 'draft lost', check: 'k' };
+    const save = jest.spyOn(db, 'saveClaimedResolution').mockRejectedValueOnce(new Error('synthetic storage failure'));
+    let first;
+    try { first = await call('ainok2:alice', ORG_A, id, 'actions', draft); } finally { save.mockRestore(); }
+    expect([first.status, first.body.error]).toEqual([503, 'operation_outcome_unknown']);
+    const replay = await call('ainok2:alice', ORG_A, id, 'actions', draft);
+    expect([replay.status, replay.body]).toEqual([409, { schema_version: 1, error: 'operation_outcome_unknown', ledger_id: first.body.ledger_id }]);
+    expect(await db.getTicketResolution(id)).toBeNull();   // the replay did not save the draft
+    expect((await context('ainok2:alice', ORG_A, id)).operations.find((o: any) => o.ledger_id === first.body.ledger_id))
+      .toMatchObject({ outcome: 'unknown', recovered: false, receipt: null });
+  });
+
+  test('close conflict says whether its resolution version was saved under this exact intent token', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    let ctx = await context('ainok2:alice', ORG_A, id);
+    // Pure refusal: stale base, nothing saved.
+    const stale = await call('ainok2:alice', ORG_A, id, 'actions', { op: 'close', idempotency_key: randomUUID(), version: ctx.ticket.version,
+      base: 5, cause: 'c', actions: 'a', check: 'k', confirm: true });
+    expect([stale.status, stale.body.error, stale.body.resolution_saved]).toEqual([409, 'conflict', null]);
+    // Saved, then the close transition is refused.
+    const close = { op: 'close', idempotency_key: randomUUID(), version: ctx.ticket.version, base: 0, cause: 'c', actions: 'a', check: 'k', confirm: true };
+    const lifecycle = jest.spyOn(ticketState, 'closeTicketLifecycle').mockResolvedValueOnce({ outcome: 'stale', ticket: null });
+    let refused;
+    try { refused = await call('ainok2:alice', ORG_A, id, 'actions', close); } finally { lifecycle.mockRestore(); }
+    expect(refused.status).toBe(409);
+    expect(refused.body.resolution_saved).toEqual({ resolution_version: 1, closure: true, intent_token: expect.stringMatching(/^ainok:/) });
+    expect((await db.getTicketResolution(id))!.versions.map((v) => v.intent_token)).toEqual([refused.body.resolution_saved.intent_token]);
+    expect((await db.getTicketById(id, null))!.status).toBe('open');
+    const replay = await call('ainok2:alice', ORG_A, id, 'actions', close);
+    expect(replay.body).toEqual({ ...refused.body, replayed: true });
+    ctx = await context('ainok2:alice', ORG_A, id);
+    expect(ctx.ticket.status).toBe('open');
+  });
+
+  test('an uncertain close is recovered only via the close linked to its own resolution version; never repeated', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const ctx = await context('ainok2:alice', ORG_A, id);
+    const close = { op: 'close', idempotency_key: randomUUID(), version: ctx.ticket.version, base: 0, cause: 'c', actions: 'a', check: 'k', confirm: true };
+    const spy = jest.spyOn(ticketUi, 'refreshStaffCard').mockRejectedValueOnce(new Error('synthetic post-write failure'));
+    let first;
+    try { first = await call('ainok2:alice', ORG_A, id, 'actions', close); } finally { spy.mockRestore(); }
+    expect([first.status, first.body.error]).toEqual([503, 'operation_outcome_unknown']);
+    const replay = await call('ainok2:alice', ORG_A, id, 'actions', close);
+    expect([replay.status, replay.body.recovered, replay.body.receipt])
+      .toEqual([200, true, { kind: 'resolution_version', applied: true, resolution_version: 1, closure: true }]);
+    const final = await db.getTicketById(id, null);
+    expect([final!.status, final!.closure_resolution_version]).toEqual(['closed', 1]);
+    expect((await db.getTicketResolution(id))!.versions).toHaveLength(1);
+    expect(sent.filter((m) => m.to === `client-${id}`)).toEqual([]);
   });
 });
 

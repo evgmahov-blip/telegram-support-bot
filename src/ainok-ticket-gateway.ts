@@ -92,12 +92,14 @@ function fail(res: any, status: number, error: string) { res.status(status).json
 // --- Durable operation ledger: one result per (principal, idempotency key) ---
 interface OperationRecord {
   _id: string; principal_ref: string; org_id: string; ticket_id: number; op: string; request_digest: string;
+  /** Derived local key of this operation (never the caller's idempotency key); locates its immutable receipt. */
+  receipt_key?: string;
   state: 'pending' | 'done' | 'rejected'; status?: number; result?: unknown; created_at: Date; finished_at?: Date | null;
 }
 const OperationSchema = new mongoose.Schema<OperationRecord>({
   _id: { type: String, required: true }, principal_ref: { type: String, required: true },
   org_id: { type: String, required: true }, ticket_id: { type: Number, required: true }, op: { type: String, required: true },
-  request_digest: { type: String, required: true }, state: { type: String, enum: ['pending', 'done', 'rejected'], required: true },
+  request_digest: { type: String, required: true }, receipt_key: { type: String, default: undefined }, state: { type: String, enum: ['pending', 'done', 'rejected'], required: true },
   status: Number, result: mongoose.Schema.Types.Mixed, created_at: { type: Date, required: true }, finished_at: { type: Date, default: null },
 }, { versionKey: false, autoIndex: false, collection: 'ainok_ticket_operations' });
 export const AinokTicketOperation = (mongoose.models.AinokTicketOperation as mongoose.Model<OperationRecord>)
@@ -126,6 +128,18 @@ function aiView(job: ai.EngineerTask | null | undefined) {
       recommended_next_steps: c.recommended_next_steps } : null,
     // Model output is a staff-internal draft. It is never sent to the client by this API.
     customer_reply_draft: c ? { text: c.customer_reply_draft, sent_to_client: false } : null };
+}
+
+type Receipt = { kind: 'internal_note' | 'resolution_version' | 'ai_request'; applied: boolean;
+  resolution_version?: number; closure?: boolean; request_id?: string };
+/** The resolution version written under exactly this intent token, or null. */
+/** What receiptOf() looks up: the AI request id for ai_handoff, otherwise the derived local board key. */
+function receiptKey(op: string, principal: string, key: string): string {
+  return op === 'ai_handoff' ? derivedUuid('ainok-ai-request', principal, key) : derivedUuid('ainok-ticket-op', principal, key);
+}
+async function savedResolution(ticketId: number, token: string) {
+  const v = (await db.getTicketResolution(ticketId))?.versions.find((x) => x.intent_token === token);
+  return v ? { resolution_version: v.version, closure: !!v.closure, intent_token: token } : null;
 }
 
 export function createAinokTicketRouter(config: TicketGatewayConfig): any {
@@ -183,6 +197,34 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     return { principal: actor.principal_ref, staff, org, ticket: ticket as db.ISupportee, raw, decision };
   }
 
+  /**
+   * Bounded status recovery for an UNKNOWN operation: only an immutable receipt written under this operation's own
+   * derived key counts (note delivery key, resolution intent token + the close linked to that exact version, the
+   * derived AI request id). Never the ticket's current state alone; transfer has no such receipt and stays UNKNOWN.
+   * Read-only: nothing is re-executed and the ledger is not changed.
+   */
+  async function receiptOf(op: string, ticketId: number, staff: string, local: string | undefined): Promise<Receipt | null> {
+    if (!local) return null;
+    if (op === 'note') {
+      return await db.InternalNote.exists({ ticketId, author_id: staff, delivery_key: `note:${ticketId}:board:${staff}:${local}` })
+        ? { kind: 'internal_note', applied: true } : null;
+    }
+    if (op === 'resolution_draft' || op === 'close') {
+      const saved = await savedResolution(ticketId, 'ainok:' + local);
+      if (!saved || saved.closure !== (op === 'close')) return null;
+      if (op === 'resolution_draft') return { kind: 'resolution_version', applied: true, resolution_version: saved.resolution_version, closure: false };
+      // The close transition records exactly this version; a saved closure version alone is not a closed ticket.
+      const t = await db.getTicketById(ticketId, null);
+      return { kind: 'resolution_version', applied: t?.closure_resolution_version === saved.resolution_version,
+        resolution_version: saved.resolution_version, closure: true };
+    }
+    if (op === 'ai_handoff') {
+      const job = (await store.read(ticketId)).ai_engineer;
+      return job?.request_id === local ? { kind: 'ai_request', applied: true, request_id: local } : null;
+    }
+    return null;
+  }
+
   async function context(staff: string, ticket: db.ISupportee, org: OrgRef, principal: string) {
     const id = ticket.ticketId;
     const [events, resolution, engineer, operations] = await Promise.all([
@@ -217,9 +259,13 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       permissions: { manage },
       // The caller's own operations on this ticket. `unknown` means the effect may or may not have happened:
       // compare with history/resolution/ai_engineer above, never re-send under a new key.
-      operations: operations.map((o) => ({ ledger_id: o._id, op: o.op,
-        outcome: o.state === 'pending' ? 'unknown' : o.state === 'done' ? 'applied' : 'rejected',
-        status: o.status ?? null, created_at: o.created_at, finished_at: o.finished_at ?? null })),
+      operations: await Promise.all(operations.map(async (o) => {
+        const receipt = o.state === 'pending' ? await receiptOf(o.op, id, staff, o.receipt_key) : null;
+        return { ledger_id: o._id, op: o.op,
+          outcome: o.state === 'pending' ? (receipt?.applied ? 'applied' : 'unknown') : o.state === 'done' ? 'applied' : 'rejected',
+          status: o.status ?? null, created_at: o.created_at, finished_at: o.finished_at ?? null,
+          ...(o.state === 'pending' ? { recovered: !!receipt?.applied, receipt } : {}) };
+      })),
     };
   }
 
@@ -307,14 +353,22 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       const requestDigest = digest([a.org, a.ticket.ticketId, body]);
       try {
         await AinokTicketOperation.create({ _id: ledgerKey, principal_ref: a.principal, org_id: a.org.id, ticket_id: a.ticket.ticketId,
-          op, request_digest: requestDigest, state: 'pending', created_at: new Date() });
+          op, request_digest: requestDigest, receipt_key: receiptKey(op, a.principal, body.idempotency_key), state: 'pending',
+          created_at: new Date() });
       } catch (err) {
         ledgerKey = null;
         if ((err as { code?: number }).code !== 11000) throw err;
         const prior = await AinokTicketOperation.findById(ledger_id).lean();
         if (!prior || prior.request_digest !== requestDigest) return deny(409, 'idempotency_key_conflict');
         // An outcome that was never recorded is UNKNOWN: report it with its ledger id, never repeat the effect.
-        if (prior.state === 'pending') return res.status(409).json({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id });
+        // Only this key's own immutable receipt may prove it applied (read-only; the ledger stays pending).
+        if (prior.state === 'pending') {
+          const receipt = await receiptOf(op, a.ticket.ticketId, a.staff, receiptKey(op, a.principal, body.idempotency_key));
+          if (receipt?.applied) {
+            return res.status(200).json({ schema_version: 1, op, ticket_id: a.ticket.ticketId, ledger_id, replayed: true, recovered: true, receipt });
+          }
+          return res.status(409).json({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id, ...(receipt ? { receipt } : {}) });
+        }
         // Deterministic: the recorded status and body, whatever the ticket looks like now.
         return res.status(prior.status || 200).json({ ...(prior.result as object), replayed: true });
       }
@@ -324,8 +378,12 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
           ...(await execute(op, a.staff, a.principal, body.idempotency_key, a.ticket, body, a.org)) };
       } catch (error) {
         // Deterministic refusals of the delegated service (its own CAS/authority checks) are recorded exactly and
-        // replayed unchanged. close may refuse after saving its resolution version; card/history show that state.
-        if (error instanceof WorkError) { status = 409; result = { schema_version: 1, error: 'conflict', message: error.message, ledger_id }; }
+        // replayed unchanged. close may refuse after saving its resolution version: `resolution_saved` says so exactly.
+        if (error instanceof WorkError) {
+          status = 409; result = { schema_version: 1, error: 'conflict', message: error.message, ledger_id };
+          // close: say machine-readably whether its resolution version was already saved under this exact intent token.
+          if (op === 'close') result.resolution_saved = await savedResolution(a.ticket.ticketId, 'ainok:' + receiptKey(op, a.principal, body.idempotency_key));
+        }
         else if (error instanceof ai.EngineerError) { status = 409; result = { schema_version: 1, error: error.code, ledger_id }; }
         else throw error;
       }
