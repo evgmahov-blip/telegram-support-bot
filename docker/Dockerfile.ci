@@ -1,7 +1,9 @@
 # Test dependencies and source are isolated from the production build context.
 FROM node:24.15.0-alpine3.22@sha256:b689d4005875ae167178471a7a622ec2909459a3bbb32277260be1971af7a99f
 WORKDIR /bot
-RUN apk add --no-cache python3 build-base
+# git and GNU gzip: test/docker-validation-image-artifact.test.ts runs scripts/docker-validation.cjs
+# (git archive, gzip -n) in a temporary repository. Test image only.
+RUN apk add --no-cache python3 build-base git gzip
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY tsconfig.json jest.config.js jest.setup.js ./
@@ -9,6 +11,9 @@ COPY src ./src
 COPY test ./test
 COPY deploy ./deploy
 COPY Dockerfile .gitignore ./
+# Only what test/docker-validation-image-artifact.test.ts reads/runs; no other .github or scripts content.
+COPY .github/workflows/most-core-ci.yml ./.github/workflows/most-core-ci.yml
+COPY scripts/docker-validation.cjs ./scripts/docker-validation.cjs
 RUN npm run build
 # Installer checks refuse root; run tests as the production container UID/GID.
 USER 1000:1000
