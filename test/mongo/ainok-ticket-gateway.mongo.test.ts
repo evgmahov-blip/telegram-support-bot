@@ -43,6 +43,8 @@ import { executeBridge, bridgeDependencies } from '../../src/ai-engineer-bridge'
 import { initializeEngineerIndexes } from '../../src/ai-engineer-store';
 import { EngineerWorker } from '../../src/ai-engineer-worker';
 import { AinokTicketOperation } from '../../src/ainok-ticket-gateway';
+import { boardRequest, ticketVersion } from '../../src/board-api';
+import { staffRef } from '../../src/board-access';
 
 const INSTANCE = 'support-it-1', AUDIENCE = 'ainok2-tickets', KEY_ID = 'k1', KEY = 'k'.repeat(48);
 // Owner-read channel of the same binding: must never be accepted for ticket operations.
@@ -429,6 +431,73 @@ describe('replay stability: deterministic 409 and UNKNOWN', () => {
     expect([final!.status, final!.closure_resolution_version]).toEqual(['closed', 1]);
     expect((await db.getTicketResolution(id))!.versions).toHaveLength(1);
     expect(sent.filter((m) => m.to === `client-${id}`)).toEqual([]);
+  });
+});
+
+describe('client channel on the standard routes (client transport = stubbed middleware.sendMessage)', () => {
+  const clientSends = (id: number) => sent.filter((m) => m.to === `client-${id}`);
+  const legacy = async (actor: string, id: number, extra: Record<string, unknown>) => {
+    const t = (await db.getTicketById(id, null))!;
+    return boardRequest(actor, { ...extra, id, version: ticketVersion(t), key: randomUUID(), actor: staffRef(actor) });
+  };
+
+  test('note and transfer never message the client, on the legacy board route and through the gateway', async () => {
+    const id = await seedTicket(ORG_A, STAFF.sam, 'synthetic');
+    await legacy(STAFF.sam, id, { op: 'note', text: 'legacy internal note' });
+    await legacy(STAFF.sam, id, { op: 'give', target: staffRef(STAFF.alice) });
+    expect((await db.getTicketById(id, null))!.assigned_to).toBe(STAFF.alice);
+    let ctx = await context('ainok2:sam', ORG_A, id);
+    const note = await call('ainok2:sam', ORG_A, id, 'actions', { op: 'note', idempotency_key: randomUUID(), version: ctx.ticket.version, text: 'gateway note' });
+    expect(note.status).toBe(200);
+    ctx = await context('ainok2:sam', ORG_A, id);
+    const bob = ctx.colleagues.find((c: any) => c.name === 'Bob');
+    const moved = await call('ainok2:sam', ORG_A, id, 'actions', { op: 'transfer', idempotency_key: randomUUID(), version: ctx.ticket.version, target: bob.ref });
+    expect(moved.status).toBe(200);
+    expect((await db.getTicketById(id, null))!.assigned_to).toBe(STAFF.bob);
+    expect(await db.InternalNote.countDocuments({ ticketId: id })).toBe(2);
+    expect(clientSends(id)).toEqual([]);
+  });
+
+  test('legacy close keeps notifying the client; only the gateway close requests notifyUser: false', async () => {
+    const lifecycle = jest.spyOn(ticketState, 'closeTicketLifecycle'); // call-through: arguments are inspected
+    try {
+      const old = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+      await legacy(STAFF.alice, old, { op: 'done', confirm: true, notify: true, base: 0, text: 'legacy actions', cause: 'c', check: 'k' });
+      expect(lifecycle).toHaveBeenCalledTimes(1);
+      expect(lifecycle.mock.calls[0][3]).toMatchObject({ notifyUser: true, resolutionVersion: 1 });
+      expect((await db.getTicketById(old, null))!.status).toBe('closed');
+      expect(clientSends(old)).toHaveLength(1); // the unchanged legacy closure notice
+
+      const gw = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+      const ctx = await context('ainok2:alice', ORG_A, gw);
+      const close = await call('ainok2:alice', ORG_A, gw, 'actions', { op: 'close', idempotency_key: randomUUID(), version: ctx.ticket.version,
+        base: 0, cause: 'c', actions: 'a', check: 'k', confirm: true });
+      expect([close.status, close.body.client_notified]).toEqual([200, false]);
+      expect(lifecycle).toHaveBeenCalledTimes(2);
+      expect(lifecycle.mock.calls[1][3]).toMatchObject({ notifyUser: false, resolutionVersion: 1 });
+      expect((await db.getTicketById(gw, null))!.status).toBe('closed');
+      expect(clientSends(gw)).toEqual([]);
+    } finally { lifecycle.mockRestore(); }
+  });
+
+  test('an UNKNOWN close never becomes applied when the ticket is later closed under another intent\'s version', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const ctx = await context('ainok2:alice', ORG_A, id);
+    const close = { op: 'close', idempotency_key: randomUUID(), version: ctx.ticket.version, base: 0, cause: 'c', actions: 'a', check: 'k', confirm: true };
+    // Version 1 is saved under this intent token, then the close transition fails with an unknown outcome.
+    const lifecycle = jest.spyOn(ticketState, 'closeTicketLifecycle').mockRejectedValueOnce(new Error('synthetic transport loss'));
+    let first;
+    try { first = await call('ainok2:alice', ORG_A, id, 'actions', close); } finally { lifecycle.mockRestore(); }
+    expect([first.status, first.body.error]).toEqual([503, 'operation_outcome_unknown']);
+    // A different intent (legacy board) saves version 2 and closes the ticket with it.
+    await legacy(STAFF.alice, id, { op: 'done', confirm: true, notify: true, base: 1, text: 'other intent', cause: 'c', check: 'k' });
+    expect([(await db.getTicketById(id, null))!.closure_resolution_version]).toEqual([2]);
+    const replay = await call('ainok2:alice', ORG_A, id, 'actions', close);
+    expect([replay.status, replay.body.error, replay.body.receipt])
+      .toEqual([409, 'operation_outcome_unknown', { kind: 'resolution_version', applied: false, resolution_version: 1, closure: true }]);
+    expect((await db.getTicketResolution(id))!.versions.map((v) => v.version)).toEqual([1, 2]); // nothing re-executed
+    const op = (await context('ainok2:alice', ORG_A, id)).operations.find((o: any) => o.op === 'close');
+    expect(op).toMatchObject({ outcome: 'unknown', recovered: false });
   });
 });
 

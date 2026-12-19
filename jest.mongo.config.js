@@ -7,6 +7,12 @@
 const GATEWAY = '<rootDir>/test/mongo/ainok-ticket-gateway.mongo.test.ts';
 const NATIVE_CONCLUSION = '<rootDir>/test/mongo/ainok-local-conclusion.mongo.test.ts';
 const paired = Boolean(process.env.AINOK_COPY && process.env.AINOK_CONCLUSION_COPY);
+// A required paired run (AINOK_E2E_REQUIRED=1) must not silently drop the native suite: fail at config load.
+if (process.env.AINOK_E2E_REQUIRED === '1' && !paired) {
+    throw new Error('AINOK_E2E_REQUIRED=1 needs both AINOK_COPY and AINOK_CONCLUSION_COPY');
+}
+// Recorded in the run log either way.
+process.stderr.write(`test:mongo: native AINOK2 conclusion suite ${paired ? 'included' : 'excluded (not a paired run)'}\n`);
 
 module.exports = {
     preset: 'ts-jest',
