@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as YAML from 'yaml';
 const rollout = require('../deploy/vm3902/app-rollout.cjs');
 const {validateManifest, effectiveMounts, verifyModels, verifyImages, verifyContainer, verifyUnit, verifyEnvironment,
-  renderDropIn, LAYER, IMAGE_ENV, DROPIN} = rollout;
+  renderDropIn, liveCommand, composeConfigArgs, LAYER, IMAGE_ENV, DROPIN} = rollout;
 
 const root = path.resolve(__dirname, '..');
 const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
@@ -37,9 +37,13 @@ function fakeDocker(m: any, opts: {mutate?: (model: any) => void; ids?: Record<s
   const calls: string[][] = [];
   const docker = (args: string[], env: Record<string, string>) => {
     calls.push(args);
+    // Strict like the real Docker CLI: global Compose flags without the `compose` subcommand are an error
+    // (the CI failure of 9cfc1904: `docker --project-name ... config`). Only these top-level commands are used.
+    if (!['compose', 'image', 'ps', 'inspect'].includes(args[0])) throw new Error(`unknown docker command: ${args[0]}`);
     if (args[0] === 'image') return (opts.ids ?? {[m.current_image.ref]: m.current_image.id, [m.candidate_image.ref]: m.candidate_image.id})[args[args.length - 1]] ?? '';
     if (args[0] === 'ps') return opts.ps ?? 'abc123\n';
     if (args[0] === 'inspect') return JSON.stringify([opts.container]);
+    expect(args[0]).toBe('compose');
     expect(args.slice(-3)).toEqual(['config', '--format', 'json']);
     const model = liveModel(m);
     const files = args.filter((_a, i) => args[i - 1] === '--file');
@@ -64,7 +68,7 @@ describe('VM3902 app-only rollout layer', () => {
     const layer = YAML.parse(read(LAYER));
     expect(layer).toEqual({services: {supportbot: {image: expect.stringMatching(/^\$\{SUPPORTBOT_APP_IMAGE:\?/)}}});
     const m = validateManifest(example());
-    expect(() => fakeDocker(m).docker([...m.compose_global_args, '--file', LAYER, 'config', '--format', 'json'], {})).toThrow('required variable');
+    expect(() => fakeDocker(m).docker(composeConfigArgs(m, true), {})).toThrow('required variable');
   });
 
   test('default mode is untouched: base unit and checker keep the one-mount contract', () => {
@@ -80,9 +84,40 @@ describe('VM3902 app-only rollout layer', () => {
     const {docker, calls} = fakeDocker(m);
     expect(verifyModels(m, docker)).toEqual({diff: ['services.supportbot.image']});
     // Exactly the live chain, then the same chain plus one --file layer. No other argument changes.
-    expect(calls[0]).toEqual([...m.compose_global_args, 'config', '--format', 'json']);
-    expect(calls[1]).toEqual([...m.compose_global_args, '--file', LAYER, 'config', '--format', 'json']);
+    expect(calls[0]).toEqual(['compose', ...m.compose_global_args, 'config', '--format', 'json']);
+    expect(calls[1]).toEqual(['compose', ...m.compose_global_args, '--file', LAYER, 'config', '--format', 'json']);
     expect(effectiveMounts(liveModel(m), 'supportbot')).toHaveLength(6);
+  });
+
+  test('regression 9cfc1904: every Compose call is `docker compose ...`; plain Docker calls stay plain', () => {
+    const m = validateManifest(example());
+    const container = {Image: m.current_image.id,
+      Mounts: m.mounts.map((x: any) => ({Type: x.type, Source: x.source, Destination: x.target, RW: !x.read_only}))};
+    const {docker, calls} = fakeDocker(m, {container});
+    verifyModels(m, docker); verifyImages(m, docker); verifyContainer(m, docker, 'current');
+    expect(calls.map(c => c[0])).toEqual(['compose', 'compose', 'image', 'image', 'ps', 'inspect']);
+    expect(calls[2].slice(0, 2)).toEqual(['image', 'inspect']);
+    // Old argv shape is refused by the strict fake, as by the real CLI.
+    expect(() => docker([...m.compose_global_args, 'config', '--format', 'json'], {})).toThrow('unknown docker command: --project-name');
+    // The render prefix is exactly the systemd ExecStart prefix (live and candidate); only the subcommand tail differs.
+    for (const withLayer of [false, true]) {
+      const start = liveCommand(m, withLayer).start;
+      const render = composeConfigArgs(m, withLayer);
+      expect(render.slice(0, -3)).toEqual(start.slice(0, -m.up_args.length));
+      expect(render[0]).toBe('compose');
+    }
+  });
+
+  test('systemd argv: live is `docker compose <chain> up ...`; candidate adds only `--file <layer>` before `up`', () => {
+    const m = validateManifest(example());
+    const live = ['/usr/bin/docker', ...liveCommand(m, false).start];
+    const cand = ['/usr/bin/docker', ...liveCommand(m, true).start];
+    expect(live).toEqual(['/usr/bin/docker', 'compose', ...m.compose_global_args, 'up', '--no-build', '--no-deps', '--abort-on-container-failure']);
+    const at = live.indexOf('up');
+    expect(cand).toEqual([...live.slice(0, at), '--file', LAYER, ...live.slice(at)]);
+    const dropIn = renderDropIn(m, '/srv/example/app-rollout.json');
+    expect(dropIn).toContain(`ExecStart=${cand.join(' ')}\n`);
+    expect(dropIn).toContain(`ExecStop=${['/usr/bin/docker', 'compose', ...m.compose_global_args, '--file', LAYER, 'stop'].join(' ')}\n`);
   });
 
   test.each([
@@ -142,6 +177,8 @@ describe('VM3902 app-only rollout layer', () => {
       m => { m.compose_global_args.push('--file', 'a b.yaml'); },
       m => { m.compose_global_args.push('--file', '$HOME/x.yaml'); },
       m => { m.compose_global_args.push('--file', '%h/x.yaml'); },
+      m => { m.compose_global_args.unshift('compose'); },
+      m => { m.compose_global_args.unshift('/usr/bin/docker', 'compose'); },
       m => { m.up_args = ['up', '--abort-on-container-failure']; },
       m => { m.up_args = ['up', '--no-build', '--abort-on-container-failure']; },
       m => { m.stop_args = ['down']; },

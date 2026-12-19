@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {execFileSync} from 'child_process';
-const {validateManifest, effectiveMounts, verifyModels, realDocker, LAYER, IMAGE_ENV} = require('../deploy/vm3902/app-rollout.cjs');
+const {validateManifest, effectiveMounts, verifyModels, realDocker, composeConfigArgs, LAYER, IMAGE_ENV} = require('../deploy/vm3902/app-rollout.cjs');
 
 // Real `docker compose config` over a synthetic six-file chain shaped like the live VM3902 stack
 // (base, runtime, support development, gateway, board, workspace) plus the real compose.app-image.yaml.
@@ -24,8 +24,8 @@ suite('VM3902 app-only rollout against real docker compose config', () => {
     fs.writeFileSync(path.join(dir, rel), text, {mode});
   };
   const copy = (rel: string) => write(rel, fs.readFileSync(path.join(root, rel), 'utf8'));
-  const render = (withLayer: boolean, env: Record<string, string>) => JSON.parse(realDocker(m)(
-    [...m.compose_global_args, ...(withLayer ? ['--file', LAYER] : []), 'config', '--format', 'json'], env));
+  // Same argv the tool uses: `docker compose <globals> [--file layer] config --format json`.
+  const render = (withLayer: boolean, env: Record<string, string>) => JSON.parse(realDocker(m)(composeConfigArgs(m, withLayer), env));
 
   beforeAll(() => {
     delete process.env[IMAGE_ENV];

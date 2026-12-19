@@ -40,6 +40,8 @@ function validateManifest(m) {
   if (!files.length || g.some((a, i) => a === '-f' || (a === '--file' && !g[i + 1]))) fail('manifest: use explicit --file FILE pairs');
   if (files.some(f => path.basename(f) === path.basename(LAYER))) fail('manifest: live chain must not already contain the app layer');
   if (g.includes('up') || g.includes('config')) fail('manifest: subcommands belong in up_args/stop_args');
+  // Only Compose global flags: the tool itself prefixes `compose` (and the docker binary) exactly as the unit does.
+  if (g.includes('compose') || g.includes('docker') || !g[0].startsWith('--')) fail('manifest: compose_global_args are Compose flags only, without docker/compose');
   if (m.up_args[0] !== 'up' || !m.up_args.includes('--no-build') || !m.up_args.includes('--no-deps')) {
     fail('manifest: up_args must be the live `up ... --no-build --no-deps` tail');
   }
@@ -116,10 +118,18 @@ function liveCommand(m, withLayer) {
   return {start: ['compose', ...globals, ...m.up_args], stop: ['compose', ...globals, ...m.stop_args], globals};
 }
 
+/**
+ * argv (after the docker binary) that renders the chain: the same `compose <globals>` prefix as the systemd
+ * ExecStart, so the proof renders exactly what the unit starts. Docker CLI calls (image inspect, ps, inspect) differ.
+ */
+function composeConfigArgs(m, withLayer) {
+  return [...liveCommand(m, withLayer).start.slice(0, -m.up_args.length), 'config', '--format', 'json'];
+}
+
 /** Core offline proof. `docker(args, env)` returns stdout; injectable for tests. */
 function verifyModels(m, docker) {
-  const current = JSON.parse(docker([...liveCommand(m, false).globals, 'config', '--format', 'json'], {}));
-  const candidate = JSON.parse(docker([...liveCommand(m, true).globals, 'config', '--format', 'json'], {[IMAGE_ENV]: m.candidate_image.ref}));
+  const current = JSON.parse(docker(composeConfigArgs(m, false), {}));
+  const candidate = JSON.parse(docker(composeConfigArgs(m, true), {[IMAGE_ENV]: m.candidate_image.ref}));
   if (current.services?.[m.service]?.image !== m.current_image.ref) fail('live chain does not render the manifest\'s original image');
   const diff = diffPaths(current, candidate);
   const expected = `services.${m.service}.image`;
@@ -229,7 +239,7 @@ function verifyEnvironment(m, env) {
 }
 
 module.exports = {validateManifest, effectiveMounts, diffPaths, verifyModels, verifyImages, verifyContainer,
-  verifyUnit, postcheck, verifyEnvironment, parseExecStart, parseUnitShow, renderDropIn, liveCommand, realDocker, LAYER, IMAGE_ENV, SCHEMA, DROPIN};
+  verifyUnit, postcheck, verifyEnvironment, parseExecStart, parseUnitShow, renderDropIn, liveCommand, composeConfigArgs, realDocker, LAYER, IMAGE_ENV, SCHEMA, DROPIN};
 
 if (require.main === module) {
   const [action, manifestPath, which, ...extra] = process.argv.slice(2);
