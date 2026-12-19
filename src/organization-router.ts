@@ -8,7 +8,7 @@ export interface AuthorizationDecision { allowed: boolean; principal_enabled: bo
 export interface CentralAuthorizer { authorize(input: { principal_ref: string; permission: OrganizationPermission; requested_org?: OrgRef }): Promise<AuthorizationDecision>; }
 export const unavailableCentralAuthorizer: CentralAuthorizer = { async authorize() { throw new Error('central authorization unavailable'); } };
 
-function validateDecision(value: unknown, instance: string): { decision: AuthorizationDecision; refs: OrgRef[] } {
+export function validateDecision(value: unknown, instance: string): { decision: AuthorizationDecision; refs: OrgRef[] } {
   if (!value || typeof value !== 'object') throw new Error('invalid authorization response');
   const decision = value as AuthorizationDecision;
   if (typeof decision.allowed !== 'boolean' || typeof decision.principal_enabled !== 'boolean' ||

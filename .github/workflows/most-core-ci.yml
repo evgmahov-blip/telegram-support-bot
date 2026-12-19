@@ -107,6 +107,41 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+  mongo-integration:
+    # Real MongoDB 8 for the AINOK2 ticket gateway and AI engineer bridge (synthetic data only).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mongodb:
+        image: mongo:8.0.17
+        ports:
+          - 127.0.0.1:27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping:1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Mongo-only integration suite
+        env:
+          TASK_MONGO_URL: mongodb://127.0.0.1:27017/
+          MONGO_TEST_ROOT: ${{ runner.temp }}/mongo-it
+        run: |
+          set -o pipefail
+          npm run test:mongo 2>&1 | tee mongo-test.log
+      - name: Upload Mongo integration log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: most-core-mongo-integration-log
+          path: mongo-test.log
+          if-no-files-found: ignore
+          retention-days: 3
+
   configuration-node24:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -1,0 +1,58 @@
+{
+  "actor": "ainok2:contract-operator",
+  "audience": "ainok2-tickets",
+  "body": "{\"idempotency_key\":\"0f8fad5b-d9cb-469f-a165-70867728950e\",\"op\":\"note\",\"text\":\"synthetic internal note\",\"version\":\"1700000000000.-.open.abc\"}",
+  "body_digest": "4d182dcd365ac4ae8037033beebb33c7c5ec608c761d0c020a3ec70fd6a2fb0b",
+  "key": "synthetic-contract-key-not-a-secret-0123456789",
+  "key_id": "contract-v1",
+  "method": "POST",
+  "nonce": "contractnonce0123456789AB",
+  "note": "Synthetic cross-repository contract vector. The key is public test data, not a secret.",
+  "operations": {
+    "ai_handoff": {
+      "fields": [
+        "goal",
+        "binding_id",
+        "binding_version"
+      ],
+      "permission": "tickets.ai_handoff.write"
+    },
+    "close": {
+      "fields": [
+        "base",
+        "cause",
+        "actions",
+        "check",
+        "confirm"
+      ],
+      "permission": "tickets.close.write"
+    },
+    "note": {
+      "fields": [
+        "text"
+      ],
+      "permission": "tickets.note.write"
+    },
+    "resolution_draft": {
+      "fields": [
+        "base",
+        "cause",
+        "actions",
+        "check"
+      ],
+      "permission": "tickets.resolution_draft.write"
+    },
+    "transfer": {
+      "fields": [
+        "target"
+      ],
+      "permission": "tickets.transfer.write"
+    }
+  },
+  "path": "/internal/v1/organizations/3f0e7c9a-1b2c-4d3e-8f4a-5b6c7d8e9f01/tickets/42/actions",
+  "read_permission": "tickets.context.read",
+  "schema": "support-ticket-gateway-v1",
+  "signature": "kg2qaxbQ1IiK_VS3d6uXgRE-j31pb9A4NO1eVN2rW28",
+  "source_instance": "support-contract-1",
+  "timestamp": "2026-12-19T10:00:00.000Z"
+}
