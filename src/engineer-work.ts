@@ -44,6 +44,7 @@ export async function finishWork(
   base: number,
   cause = '',
   check = '',
+  options: { notifyUser?: boolean } = {},
 ) {
   requireWork(
     actions.trim() && actions.length <= 2000 && cause.length <= 1000 && check.length <= 1000,
@@ -80,7 +81,7 @@ export async function finishWork(
   const version = confirmed.version;
   requireWork(version && version === saved?.current_version && version === base + 1);
   const result = await closeTicketLifecycle(current, actor, current.assigned_to, {
-    notifyUser: !isManualTicket(current),
+    notifyUser: options.notifyUser !== false && !isManualTicket(current),
     resolutionVersion: version,
     metadata: { resolution_version: version },
   });

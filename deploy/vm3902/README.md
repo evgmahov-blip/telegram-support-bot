@@ -15,6 +15,8 @@ This directory is a reviewed-candidate input for the owner-authorized replacemen
 
 The root filesystem remains read-only. Only the private configuration directory is writable by UID/GID 1000:1000; it contains YAML, sibling locks/temporary files, and the existing optional redacted debug log. See `PERSISTENCE.md` for migration and acceptance gates.
 
+An already running VM3902 stack with additional overlays is upgraded image-only through `APP_ROLLOUT.md` (`compose.app-image.yaml`, `app-rollout.cjs`, operator manifest). That procedure keeps the live Compose chain, drop-ins and mounts unchanged and does not replace this candidate stack.
+
 ## Candidate validation (synthetic services only)
 
 Configuration and Docker validation are separate jobs in `most-core-ci.yml`.
@@ -46,6 +48,21 @@ also on failure. Only `status: passed` with all expected stages for the new SHA
 is evidence of this Docker run. A missing runtime, failed test or missing stage
 is not success. Temporary source and validation images are removed afterwards.
 The Dockerfile pins Node 24.15.0 / Alpine 3.22 by digest.
+
+Image artifact (opt-in: manual runs, or PRs from the current release branch only). In CI, `docker-validation`
+checks out the exact PR head (`CANDIDATE_SHA`), as `rbac-docker-acceptance` does. After every stage, including the
+runtime smoke, has passed, `DOCKER_VALIDATION_IMAGE_EXPORT` keeps the validated production image. It is uploaded as
+the private Actions artifact `support-bot-image-<sha>-<run>-<attempt>` (retention: 3 days). Nothing is pushed to a
+registry. The artifact contains:
+- `support-bot-image.tar.gz`: the image as written by `docker save`, gzip-compressed;
+- `image-artifact.json`: `source_sha`, `image_id`, `image_config_digest`, `archive_sha256` and `build_result`.
+
+Before use:
+1. Compare `sha256sum support-bot-image.tar.gz` with `archive_sha256`, and check that `source_sha` is the release
+   SHA.
+2. Run `docker load -i`.
+3. Require that `docker image inspect --format '{{.Id}}'` equals `image_id` or `image_config_digest`.
+4. Tag only the checked image as the rollout candidate (see `APP_ROLLOUT.md`).
 
 The source candidate is input only: its approvals, exhausted review budget and
 SUCCESS/UNKNOWN effects do not carry over. This task must pass existing AOR

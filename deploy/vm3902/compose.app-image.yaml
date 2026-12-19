@@ -1,0 +1,7 @@
+# App-only rollout layer. Appended LAST to the operator's existing, unchanged Compose chain.
+# It changes exactly one value: the supportbot image. Mounts, overlays, networks, ports, secrets,
+# environment and Mongo are inherited unchanged. `app-rollout.cjs` proves that the rendered models differ in
+# services.supportbot.image only. Rollback = drop this layer -> the chain renders the original image again.
+services:
+  supportbot:
+    image: ${SUPPORTBOT_APP_IMAGE:?set by the app-rollout systemd drop-in}
