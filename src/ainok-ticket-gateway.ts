@@ -11,7 +11,7 @@ import { boardRequest, colleagues, ticketVersion } from './board-api';
 import { WorkError, finishWork } from './engineer-work';
 import { staffRef } from './board-access';
 import { staffDisplayName } from './staff-names';
-import { EngineerStore } from './ai-engineer-store';
+import { EngineerStore, captureTicketContext } from './ai-engineer-store';
 import { engineerPolicy } from './ai-engineer-bridge';
 import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { refreshStaffCard } from './ticket-ui';
@@ -124,6 +124,9 @@ function aiView(job: ai.EngineerTask | null | undefined) {
   const c = job.conclusion;
   return { state: job.state, revision: job.revision, request_id: job.request_id, binding: job.binding.display_label,
     failure_code: job.failure_code, execution_allowed: false,
+    // Gateway handoffs carry only pinned ticket-service data: no infrastructure was checked, no verified findings.
+    evidence: job.ticket_context ? { source: 'ticket_service_only', infrastructure_checked: false,
+      context_captured_at: job.ticket_context.captured_at } : { source: 'host_checks' },
     conclusion: c ? { summary: c.summary, verified_findings: c.verified_findings, hypotheses: c.hypotheses, unknowns: c.unknowns,
       recommended_next_steps: c.recommended_next_steps } : null,
     // Model output is a staff-internal draft. It is never sent to the client by this API.
@@ -291,13 +294,15 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       ai.requireEngineer(entry, 'binding_unavailable');
       const binding = ai.validateBinding(entry);
       await requireCatalogBinding(policy.scope, binding);
-      // support-conclusion-v1 never carries ticket history to the model: only the operator's goal.
+      // history stays empty. The server pins an allowlisted ticket-service snapshot (status + latest client message,
+      // redacted, untrusted) into the task; it reaches the model only via support-conclusion-v2, never via v1.
       const input = ai.snapshotInput(body.goal, '', '');
+      const ticketContext = await captureTicketContext(ticket);
       const current = (await store.read(id)).ai_engineer;
       const request_id = derivedUuid('ainok-ai-request', principal, key);
       const task_id = current ? current.task_id : derivedUuid('ainok-ai-task', principal, key);
       // The task carries its OrgRef: the bridge rechecks it against the ticket and staffAiBindings on every step.
-      let job = await store.submit(id, staff, binding, input, { task_id, request_id }, undefined, org);
+      let job = await store.submit(id, staff, binding, input, { task_id, request_id }, undefined, org, ticketContext);
       // Drain the ai.task_submitted audit outbox exactly as the bot worker does; the bridge only
       // hands out tasks without a pending projection. A failure here is left to the worker.
       try { job = (await store.repair(id)) ?? job; } catch { /* retried by the AI engineer worker */ }

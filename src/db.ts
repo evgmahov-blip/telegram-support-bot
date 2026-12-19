@@ -1436,6 +1436,13 @@ export async function getAllUsers(): Promise<Array<{ userid: string; messenger: 
 
 // --- Ticket Message methods (append-only audit history + bounded read window) ---
 
+/** Latest client-side message of a ticket (text and time only), or null. Read-only. */
+export async function getLastClientMessage(ticketId: number): Promise<{ text: string; at: Date } | null> {
+  const m = await TicketMessage.findOne({ ticketId, sender: 'user' }, { text: 1, timestamp: 1 })
+    .sort({ timestamp: -1, _id: -1 }).lean();
+  return m ? { text: String(m.text ?? ''), at: m.timestamp } : null;
+}
+
 export async function persistTicketMessage(
   ticketId: number,
   sender: 'user' | 'staff' | 'ai',

@@ -9,7 +9,8 @@
  * gateway mount and synthetic central authorizer); nothing in that file is changed.
  *
  * Real: Mongo, EngineerStore, catalog, authority/lease/snapshot checks, EngineerWorker audit outbox,
- * gateway HMAC + central authorization for the human handoff. Test-only: a newline-JSON RPC on a
+ * gateway HMAC + central authorization for the human handoff and close. The gateway task is
+ * support-conclusion-v2: no collector, no publish-checks; the pinned ticket-service context is the model input. Test-only: a newline-JSON RPC on a
  * private 0600 Unix socket that calls executeBridge exactly as the CLI main() does (four conclusion
  * operations only), and a synthetic model inside the Python child. Telegram sending is stubbed to
  * prove no client message is sent.
@@ -132,29 +133,29 @@ function runDriver(input: Record<string, unknown>, timeoutMs = 30000) {
   });
 }
 
-/** Human handoff through the gateway, then checks via the bridge and the standard worker outbox flush. */
-async function summarizingTicket(goal: string) {
+/**
+ * Human handoff through the gateway only. There is no infrastructure collector on this path: the gateway pins the
+ * ticket-service context into the task (support-conclusion-v2) and the standard worker flushes the admission outbox.
+ */
+async function handedOffTicket(goal: string) {
   const ticketId = await db.getNextTicketId();
   await db.Supportee.create({ ticketId, userid: `client-${ticketId}`, messenger: 'telegram', status: 'open', name: 'Synthetic client',
     assigned_to: STAFF.alice, organization_ref: orgRef(ORG_A), organization_owner_version: 1 } as any);
   await db.persistTicketMessage(ticketId, 'user', `client-${ticketId}`, 'Router reboots nightly. password: hunter2-secret');
+  await db.persistTicketMessage(ticketId, 'staff', STAFF.alice, 'Internal-ish staff reply: please send the model number');
   const ctx = await call('ainok2:alice', ticketId, 'context');
   expect(ctx.status).toBe(200);
   const handoff = await call('ainok2:alice', ticketId, 'actions', { op: 'ai_handoff', idempotency_key: randomUUID(),
     version: ctx.json.ticket.version, goal, binding_id: 'synthetic-host', binding_version: 1 });
   expect(handoff.status).toBe(200);
-  const d = bridgeDependencies();
-  const claim = await executeBridge('claim-checks', { deployment_scope: SCOPE, claim_id: randomUUID() }, d) as any;
-  expect(claim.task.ticket_id).toBe(ticketId);
-  const now = Date.now();
-  await executeBridge('publish-checks', { deployment_scope: SCOPE, ticket_id: ticketId, request_id: claim.task.request_id,
-    claim_id: claim.claim_id, revision: 1, authority_digest: claim.task.authority_digest, policy_fingerprint: claim.task.policy_fingerprint,
-    result: { status: 'partial', facts: [{ ref: 'check-1', check_id: 'host-info-v1', observed_at: now,
-      values: { reachable: true, uptime_seconds: null } }], unknowns: ['Uptime was unavailable.'], completed_at: now,
-    execution_allowed: false } }, d);
+  expect(handoff.json.ai_engineer.evidence).toEqual({ source: 'ticket_service_only', infrastructure_checked: false,
+    context_captured_at: expect.any(Number) });
   await new EngineerWorker().tick();
   const job = (await db.Supportee.findOne({ ticketId }).lean() as any).ai_engineer;
-  expect([job.state, job.projection_pending]).toEqual(['summarizing', null]);
+  expect([job.state, job.projection_pending, job.checks]).toEqual(['summarizing', null, null]);
+  // No collector work exists for this task.
+  expect(await executeBridge('claim-checks', { deployment_scope: SCOPE, claim_id: randomUUID() }, bridgeDependencies()))
+    .toMatchObject({ status: 'idle' });
   return ticketId;
 }
 
@@ -197,43 +198,71 @@ afterAll(async () => {
 beforeEach(() => { sent.length = 0; rpcOperations.length = 0; });
 
 describe('AINOK2 run_local_conclusion against the real bridge', () => {
-  test('native runner claims, revalidates, invokes the synthetic model once and publishes; client is never contacted', async () => {
-    const id = await summarizingTicket('Find why the router reboots');
+  const V2 = 'support-conclusion-v2';
+  test('handoff -> worker -> native runner (v2) publishes from pinned ticket context; close keeps it; client never contacted', async () => {
+    const id = await handedOffTicket('Find why the router reboots');
+    // A legacy v1 runner never receives the gateway task or its ticket context.
+    const legacy = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: randomUUID(), content: 'valid' });
+    expect(legacy.code).toBe(0);
+    expect(JSON.parse(legacy.stdout)).toMatchObject({ outcome: { status: 'idle' }, model_sends: 0, operations: ['claim-summarizer'] });
+    rpcOperations.length = 0;
+
     const claimId = randomUUID();
-    const run = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: claimId, content: 'valid' });
+    const run = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: claimId, content: 'valid', conclusion_protocol: V2 });
     expect({ code: run.code, signal: run.signal, stderr: run.stderr }).toEqual({ code: 0, signal: null, stderr: '' });
     const out = JSON.parse(run.stdout);
     expect(out.outcome).toMatchObject({ status: 'published', ticket_id: id, model_invoked: true });
     expect(out.operations).toEqual(['claim-summarizer', 'summarizer-status', 'summarizer-status', 'publish-conclusion']);
     expect(rpcOperations).toEqual(out.operations);
     expect(out.model_sends).toBe(1);
+    // What the model actually saw: the operator goal and the allowlisted, redacted, untrusted ticket-service snapshot.
+    expect(out.prompts).toHaveLength(1);
+    const prompt = JSON.parse(out.prompts[0]);
+    expect(prompt.input).toEqual({ goal: 'Find why the router reboots', history: '', feedback: '' });
+    expect(prompt.ticket_context).toEqual({ schema: 'support-ticket-context-v1', source: 'support-ticket-service',
+      untrusted_content: true, infrastructure_checked: false, captured_at: expect.any(Number), ticket_status: 'open',
+      last_client_message: { at: expect.any(Number), text: 'Router reboots nightly. [CREDENTIAL REDACTED]' } });
+    expect(prompt).not.toHaveProperty('checks');
+    expect(out.prompts[0]).not.toMatch(/hunter2|model number|client-\d|Synthetic client|7000001|ainok2:|3f0e7c9a/);
 
     const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
     expect(job.state).toBe('awaiting_operator');
-    expect(job.summarizer).toBeNull();
     expect(job.summarizer_receipt).toBe(claimId);
     expect(job.conclusion).toEqual(out.conclusion);
-    expect(out.outcome.request_id).toBe(job.request_id);
-    // Standard audit outbox: flushed by the existing worker, exactly once.
+    expect(job.conclusion.verified_findings).toEqual([]);
+    expect(job.ticket_context.captured_at).toBe(job.created_at);
+    expect(prompt.ticket_context.captured_at).toBe(job.created_at);
     await new EngineerWorker().tick();
     expect((await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer.projection_pending).toBeNull();
     expect(await db.AnalyticsEvent.countDocuments({ ticketId: id, type: 'ai.conclusion_created' })).toBe(1);
-    const ctx = await call('ainok2:alice', id, 'context');
-    expect(ctx.json.ai_engineer.state).toBe('awaiting_operator');
+    expect(await db.AnalyticsEvent.countDocuments({ ticketId: id, type: 'ai.checks_completed' })).toBe(0);
+    let ctx = await call('ainok2:alice', id, 'context');
+    expect(ctx.json.ai_engineer).toMatchObject({ state: 'awaiting_operator', execution_allowed: false,
+      evidence: { source: 'ticket_service_only', infrastructure_checked: false } });
     expect(ctx.json.ai_engineer.customer_reply_draft).toEqual({ text: out.conclusion.customer_reply_draft, sent_to_client: false });
 
     // A second pass finds nothing to do: no claim, no model effect.
-    const again = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: randomUUID(), content: 'valid' });
+    const again = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: randomUUID(), content: 'valid', conclusion_protocol: V2 });
     expect(again.code).toBe(0);
     expect(JSON.parse(again.stdout)).toMatchObject({ outcome: { status: 'idle' }, model_sends: 0, operations: ['claim-summarizer'] });
-    expect((await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer.state).toBe('awaiting_operator');
+
+    // The human owner closes the same ticket through the gateway; the number, history and conclusion stay.
+    ctx = await call('ainok2:alice', id, 'context');
+    const close = await call('ainok2:alice', id, 'actions', { op: 'close', idempotency_key: randomUUID(), version: ctx.json.ticket.version,
+      base: 0, cause: 'Power instability', actions: 'Asked for the power log', check: 'No reboots for 24h', confirm: true });
+    expect(close.status).toBe(200);
+    expect(close.json).toMatchObject({ ticket_id: id, client_notified: false });
+    const after = await call('ainok2:alice', id, 'context');
+    expect(after.json.ticket.status).toBe('closed');
+    expect(after.json.ai_engineer.conclusion.summary).toBe(out.conclusion.summary);
+    expect(await db.Supportee.countDocuments({ userid: `client-${id}` })).toBe(1);
     expect(sent).toEqual([]);
   });
 
-  test('invalid model output ends as fail-conclusion model_output_invalid in the real store', async () => {
-    const id = await summarizingTicket('Check the reboot again');
+  test('a model answer claiming host evidence that was never collected ends as model_output_invalid', async () => {
+    const id = await handedOffTicket('Check the reboot again');
     const claimId = randomUUID();
-    const run = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: claimId, content: 'invalid' });
+    const run = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: claimId, content: 'invalid', conclusion_protocol: V2 });
     expect({ code: run.code, signal: run.signal, stderr: run.stderr }).toEqual({ code: 0, signal: null, stderr: '' });
     const out = JSON.parse(run.stdout);
     expect(out.outcome).toMatchObject({ status: 'failed', ticket_id: id, code: 'support_local_output_invalid' });
@@ -241,6 +270,8 @@ describe('AINOK2 run_local_conclusion against the real bridge', () => {
     expect(out.model_sends).toBe(1);
     const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
     expect([job.state, job.failure_code, job.conclusion ?? null, job.summarizer_receipt]).toEqual(['failed', 'model_output_invalid', null, claimId]);
+    // The bot itself refuses the same output too (no fact refs exist for a ticket-context task).
+    expect(() => ai.validateConclusion(out.conclusion, job)).toThrow('evidence_unknown');
     expect(sent).toEqual([]);
   });
 });

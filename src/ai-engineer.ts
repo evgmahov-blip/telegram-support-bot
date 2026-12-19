@@ -12,6 +12,12 @@ export const SUMMARIZER_MS = 120_000;
 export const FACTS_MS = 5 * 60_000;
 export const PROFILE = 'host-info-v1';
 export const CONCLUSION_PROTOCOL = 'support-conclusion-v1';
+/**
+ * Scoped AINOK2 gateway handoff without an infrastructure collector. The summarizer projection carries
+ * `checks: null` plus a pinned, server-owned `ticket_context`; v1 claims never see such tasks and v1 is unchanged.
+ */
+export const TICKET_CONCLUSION_PROTOCOL = 'support-conclusion-v2';
+export const TICKET_CONTEXT_SCHEMA = 'support-ticket-context-v1';
 export const GENERATION_BACKEND = 'ainoc-aor';
 
 export class EngineerError extends Error {
@@ -174,6 +180,46 @@ export interface Conclusion {
   hypotheses: string[]; unknowns: string[]; recommended_next_steps: string[]; customer_reply_draft: string;
 }
 export interface TaskInput { goal: string; history: string; feedback: string }
+/**
+ * Allowlisted ticket-service data pinned at admission (gateway handoff only). Client text is untrusted data,
+ * already redacted and bounded. No identifiers, names, staff data, notes or infrastructure facts.
+ */
+export interface TicketContext {
+  schema: typeof TICKET_CONTEXT_SCHEMA; source: 'support-ticket-service'; untrusted_content: true;
+  infrastructure_checked: false; captured_at: number; ticket_status: typeof ACTIVE_TICKETS[number];
+  last_client_message: { at: number; text: string } | null;
+}
+export const TICKET_MESSAGE_MAX = 1000;
+const CONTEXT_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+/** Bounded, control-free, redacted client text for the pinned context. */
+export function ticketContextText(value: unknown, knownSecrets: string[] = []): string {
+  const plain = String(value ?? '').replace(/\r\n?/g, '\n').replace(CONTEXT_CONTROL, ' ');
+  return redactEngineerText(plain, knownSecrets).slice(0, TICKET_MESSAGE_MAX).trim();
+}
+export function validateTicketContext(value: unknown, capturedAt?: number): TicketContext {
+  exact(value, ['schema', 'source', 'untrusted_content', 'infrastructure_checked', 'captured_at', 'ticket_status', 'last_client_message']);
+  requireEngineer(value.schema === TICKET_CONTEXT_SCHEMA && value.source === 'support-ticket-service'
+    && value.untrusted_content === true && value.infrastructure_checked === false
+    && Number.isSafeInteger(value.captured_at) && Number(value.captured_at) > 0
+    && (capturedAt === undefined || value.captured_at === capturedAt)
+    && ACTIVE_TICKETS.includes(value.ticket_status as typeof ACTIVE_TICKETS[number]), 'invalid_ticket_context');
+  const m = value.last_client_message;
+  if (m !== null) {
+    exact(m, ['at', 'text']);
+    requireEngineer(Number.isSafeInteger(m.at) && Number(m.at) > 0 && typeof m.text === 'string'
+      && m.text.length <= TICKET_MESSAGE_MAX && m.text === m.text.trim()
+      && !new RegExp(CONTEXT_CONTROL.source).test(m.text), 'invalid_ticket_context');
+  }
+  requireEngineer(byteSize(value) <= 4096, 'invalid_ticket_context');
+  return structuredClone(value) as unknown as TicketContext;
+}
+/** Staff card "technical details" section: allowed facts, or what the task was based on instead. */
+export function checksSectionText(job: Pick<EngineerTask, 'checks' | 'ticket_context'>): string {
+  return job.checks ? JSON.stringify(job.checks, null, 2)
+    : job.ticket_context ? 'Только данные заявки' : 'Проверки пока не получены';
+}
+export const conclusionProtocolOf = (task: Pick<EngineerTask, 'ticket_context'>): string =>
+  task.ticket_context ? TICKET_CONCLUSION_PROTOCOL : CONCLUSION_PROTOCOL;
 export interface Continuation { operation_id: string; request_id: string; revision: number; actor_id: string; input: TaskInput }
 export interface EngineerTask {
   schema: 'support-engineer-task-v1'; scope: string; task_id: string; request_id: string;
@@ -189,6 +235,8 @@ export interface EngineerTask {
   execution_allowed: false;
   /** Set only for AINOK2 gateway tasks: the exact organization the task was admitted for. */
   org_ref?: OrgRef;
+  /** Gateway handoff only: pinned ticket-service context; the task skips the collector (checks stay null). */
+  ticket_context?: TicketContext;
 }
 export function authorized(policy: EngineerPolicy, ticket: TicketAuthority, actor: string): boolean {
   const role = policy.staff.find(member => member.telegram_id === actor)?.role;
@@ -212,7 +260,7 @@ export function projection(request: string, version: number, type: string, actor
 }
 export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, actor: string, binding: Binding,
   input: TaskInput, now: number, ids: { task_id: string; request_id: string } = { task_id: randomUUID(), request_id: randomUUID() },
-  revision = 1, orgRef?: OrgRef): EngineerTask {
+  revision = 1, orgRef?: OrgRef, ticketContext?: Omit<TicketContext, 'captured_at'>): EngineerTask {
   requireEngineer(authorized(policy, ticket, actor), 'not_authorized');
   requireEngineer(/^[a-z][a-z0-9-]{0,63}$/.test(policy.scope), 'invalid_scope');
   uuid(ids.task_id); uuid(ids.request_id);
@@ -221,6 +269,9 @@ export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, acto
   const validatedBinding = validateBinding(binding);
   const validatedInput = snapshotInput(input.goal, input.history, input.feedback);
   // Canary: only the one admitted tuple, inside its window; task TTL never outlives the admission.
+  // Pinned at admission; bound into authority_digest. Such a task has no collector stage.
+  const pinned = ticketContext ? validateTicketContext({ ...ticketContext, captured_at: now }, now) : undefined;
+  requireEngineer(!pinned || pinned.ticket_status === ticket.status, 'state_changed');
   const admission = canaryWindow(policy, now);
   requireEngineer(canaryMatches(policy, { scope: policy.scope, ticket_id: ticket.ticketId, request_id: ids.request_id, revision,
     expected_owner: ticket.assigned_to ?? null, ticket_epoch: ticket.ai_epoch ?? 0, requested_by: actor,
@@ -228,16 +279,17 @@ export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, acto
   const expires = admission ? Math.min(now + REQUEST_MS, admission.expires_at) : now + REQUEST_MS;
   const authority = { ticket_id: ticket.ticketId, epoch: ticket.ai_epoch ?? 0, owner: ticket.assigned_to ?? null,
     actor, binding: validatedBinding, request_id: ids.request_id, revision, policy: policyFingerprint(policy), expires_at: expires,
-    ...(orgRef ? { org_ref: orgRef } : {}) };
+    ...(orgRef ? { org_ref: orgRef } : {}), ...(pinned ? { ticket_context_digest: digest(pinned) } : {}) };
   return { schema: 'support-engineer-task-v1', scope: policy.scope, ...ids, ticket_id: ticket.ticketId,
     revision, version: 1, ticket_epoch: ticket.ai_epoch ?? 0, requested_by: actor,
     expected_owner: ticket.assigned_to ?? null, binding: validatedBinding, policy_fingerprint: policyFingerprint(policy),
     input: validatedInput, input_digest: digest(validatedInput), authority_digest: digest(authority),
-    created_at: now, expires_at: expires, state: 'queued', collector: null, summarizer: null, attempts: 0,
+    created_at: now, expires_at: expires, state: pinned ? 'summarizing' : 'queued', collector: null, summarizer: null, attempts: 0,
     summarizer_snapshot_digest: null,
     checks: null, conclusion: null, failure_code: null, continuation: null, execution_allowed: false,
     collector_receipt: null, summarizer_receipt: null,
-    projection_pending: projection(ids.request_id, 1, 'ai.task_submitted', actor, now), ...(orgRef ? { org_ref: orgRef } : {}) };
+    projection_pending: projection(ids.request_id, 1, 'ai.task_submitted', actor, now), ...(orgRef ? { org_ref: orgRef } : {}),
+    ...(pinned ? { ticket_context: pinned } : {}) };
 }
 function ready(task: EngineerTask, now: number, computational = true): void {
   requireEngineer(!task.projection_pending, 'projection_pending');
@@ -256,17 +308,21 @@ export function claim(task: EngineerTask, stage: 'collector' | 'summarizer', cla
   snapshotDigest?: string): EngineerTask {
   ready(task, now); uuid(claimId);
   requireEngineer(stage === 'collector' || stage === 'summarizer', 'invalid_stage');
+  requireEngineer(!task.ticket_context || stage === 'summarizer', 'invalid_stage');
   const state = stage === 'collector' ? 'collecting' : 'summarizing';
   requireEngineer(stage === 'collector' ? ['queued', 'collecting'].includes(task.state) : task.state === state, 'invalid_state');
   requireEngineer(!task[stage] || task[stage]!.until <= now, 'lease_busy');
   if (stage === 'summarizer') {
     requireEngineer(typeof snapshotDigest === 'string' && /^[0-9a-f]{64}$/.test(snapshotDigest), 'snapshot_invalid');
     requireEngineer(task.attempts < 2, 'attempts_exhausted');
-    requireEngineer(task.checks && ['completed', 'partial'].includes(task.checks.status), 'facts_missing');
-    requireEngineer(task.checks.facts.length > 0 && task.checks.facts.every(f => f.observed_at >= now - FACTS_MS), 'facts_stale');
+    if (task.ticket_context) requireEngineer(task.checks === null, 'invalid_checks');
+    else {
+      requireEngineer(task.checks && ['completed', 'partial'].includes(task.checks.status), 'facts_missing');
+      requireEngineer(task.checks.facts.length > 0 && task.checks.facts.every(f => f.observed_at >= now - FACTS_MS), 'facts_stale');
+    }
   }
   const until = stage === 'summarizer'
-    ? Math.min(now + SUMMARIZER_MS, task.expires_at, ...task.checks!.facts.map(f => f.observed_at + FACTS_MS))
+    ? Math.min(now + SUMMARIZER_MS, task.expires_at, ...(task.checks?.facts ?? []).map(f => f.observed_at + FACTS_MS))
     // Publication after task expiry is rejected anyway; never lease past it.
     : Math.min(now + COLLECTOR_MS, task.expires_at);
   return changed(task, { state, [stage]: { claim_id: claimId, until },
@@ -278,8 +334,9 @@ export function renewSummarizer(task: EngineerTask, claimId: string, snapshotDig
   requireEngineer(task.state === 'summarizing' && task.summarizer?.claim_id === claimId
     && task.summarizer.until > now, 'lease_stale');
   requireEngineer(task.summarizer_snapshot_digest === snapshotDigest, 'snapshot_changed');
-  requireEngineer(task.checks && task.checks.facts.length > 0, 'facts_missing');
-  const factsUntil = Math.min(...task.checks.facts.map(f => f.observed_at + FACTS_MS));
+  if (task.ticket_context) requireEngineer(task.checks === null, 'invalid_checks');
+  else requireEngineer(task.checks && task.checks.facts.length > 0, 'facts_missing');
+  const factsUntil = Math.min(...(task.checks?.facts ?? []).map(f => f.observed_at + FACTS_MS));
   const until = Math.min(now + SUMMARIZER_MS, task.expires_at, factsUntil);
   requireEngineer(until > now, 'facts_stale');
   return changed(task, { summarizer: { claim_id: claimId, until } });
@@ -335,7 +392,8 @@ export function validateConclusion(value: unknown, task: EngineerTask): Conclusi
 }
 export function finishConclusion(task: EngineerTask, claimId: string, result: unknown, now: number): EngineerTask {
   lease(task, 'summarizer', claimId, now); requireEngineer(task.state === 'summarizing', 'invalid_state');
-  requireEngineer(task.checks?.facts.every(f => f.observed_at >= now - FACTS_MS), 'facts_stale');
+  // A ticket-context task has no facts, so validateConclusion admits no verified findings for it.
+  if (!task.ticket_context) requireEngineer(task.checks?.facts.every(f => f.observed_at >= now - FACTS_MS), 'facts_stale');
   return changed(task, { state: 'awaiting_operator', summarizer: null, summarizer_receipt: claimId, conclusion: validateConclusion(result, task) },
     'ai.conclusion_created', task.requested_by, now);
 }

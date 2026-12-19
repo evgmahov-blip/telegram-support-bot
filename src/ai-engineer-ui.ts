@@ -244,7 +244,7 @@ export async function handleEngineerCallback(ctx: Context, p: string[]): Promise
         c?.verified_findings.map((f: any) => `${f.text} [${f.evidence_refs.join(', ')}]`).join('\n') || 'Нет',
         c?.hypotheses.join('\n') || 'Нет', c?.unknowns.join('\n') || 'Нет',
         c?.recommended_next_steps.join('\n') || 'Нет', c?.customer_reply_draft || 'Нет',
-        job.checks ? JSON.stringify(job.checks, null, 2) : 'Проверки пока не получены'];
+        ai.checksSectionText(job as ai.EngineerTask)];
       const labels = ['Задание', 'Доработка', 'Итог', 'Подтверждено', 'Гипотезы', 'Неизвестно', 'Рекомендации', 'Черновик ответа — не отправлен', 'Технические детали — разрешённые факты'];
       // Each contract section is bounded; escape before splitting to keep entities intact.
       const raw = String(sections[section]);

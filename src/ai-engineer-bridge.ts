@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import cache from './cache';
 import * as db from './db';
 import * as ai from './ai-engineer';
-import { EngineerStore, EngineerTicket, initializeEngineerIndexes } from './ai-engineer-store';
+import { EngineerStore, EngineerTicket, initializeEngineerIndexes, knownBotSecrets } from './ai-engineer-store';
 import * as catalog from './ai-engineer-catalog';
 import { isAbsolute } from 'path';
 import { orgBindingAllowed, parseOrgAiBindings, type ParsedOrgAiBindings } from './ainok-org-ai-bindings';
@@ -41,17 +41,21 @@ export function publicEnvelope(job: ai.EngineerTask) {
     policy_fingerprint: job.policy_fingerprint, created_at: job.created_at, expires_at: job.expires_at,
     execution_allowed: false };
 }
-function knownBotSecrets(): string[] {
-  const c = cache.config;
-  return [c.bot_token, c.llm_api_key, c.slack_bot_token, c.discord_bot_token, c.api_token, c.mongodb_uri]
-    .filter((v): v is string => typeof v === 'string' && v.length >= 8);
-}
 export function summarizerProjection(job: ai.EngineerTask, now: number, secrets: string[] = knownBotSecrets()) {
-  ai.requireEngineer(job.checks, 'facts_missing');
   const input = { goal: ai.redactEngineerText(job.input.goal, secrets), history: '',
     feedback: ai.redactEngineerText(job.input.feedback, secrets) };
-  const checks = ai.validateChecks(job.checks, now);
   const task = publicEnvelope(job);
+  if (job.ticket_context) {
+    // support-conclusion-v2: no infrastructure facts exist (checks: null); only the pinned ticket-service context.
+    ai.requireEngineer(job.checks === null, 'invalid_checks');
+    const pinned = ai.validateTicketContext(job.ticket_context, job.created_at);
+    const ticket_context = { ...pinned, last_client_message: pinned.last_client_message
+      && { at: pinned.last_client_message.at, text: ai.ticketContextText(pinned.last_client_message.text, secrets) } };
+    const checks = null;
+    return { task, input, checks, ticket_context, snapshot_digest: ai.digest({ task, input, checks, ticket_context }) };
+  }
+  ai.requireEngineer(job.checks, 'facts_missing');
+  const checks = ai.validateChecks(job.checks, now);
   return { task, input, checks, snapshot_digest: ai.digest({ task, input, checks }) };
 }
 const LIVE_COMPUTE_STATES = new Set<ai.EngineerState>(['queued', 'collecting', 'summarizing']);
@@ -69,18 +73,19 @@ function exactFailureReceipt(job: ai.EngineerTask, claimId: unknown, snapshotDig
   return job.state === 'failed';
 }
 function conclusionReceiptResponse(job: ai.EngineerTask, snapshotDigest: unknown) {
-  return { protocol: ai.CONCLUSION_PROTOCOL, status: 'awaiting_operator' as const, request_id: job.request_id,
+  return { protocol: ai.conclusionProtocolOf(job), status: 'awaiting_operator' as const, request_id: job.request_id,
     revision: job.revision, snapshot_digest: snapshotDigest, execution_allowed: false as const };
 }
 function failureReceiptResponse(job: ai.EngineerTask, snapshotDigest: unknown) {
-  return { protocol: ai.CONCLUSION_PROTOCOL, status: 'failed' as const, request_id: job.request_id,
+  return { protocol: ai.conclusionProtocolOf(job), status: 'failed' as const, request_id: job.request_id,
     revision: job.revision, snapshot_digest: snapshotDigest, execution_allowed: false as const };
 }
 export interface BridgeDependencies {
   policy: () => ai.EngineerPolicy; store: EngineerStore;
   findClaim: (claimId: string) => Promise<EngineerTicket | null>;
   findQueued: (excluded: string[]) => Promise<EngineerTicket | null>;
-  findSummarizer: (excluded: string[]) => Promise<EngineerTicket | null>;
+  /** Only tasks of the requested conclusion protocol (v1: host facts; v2: pinned ticket context, no facts). */
+  findSummarizer: (excluded: string[], protocol: string) => Promise<EngineerTicket | null>;
   publishCatalog: typeof catalog.publishCatalog;
   bindingAllowed: typeof catalog.requireCatalogBinding;
   /** Organization scope of AINOK2 gateway tasks; a no-op for tasks without org_ref (Telegram). */
@@ -132,7 +137,7 @@ export function bridgeDependencies(): BridgeDependencies {
           ] } },
         ] }).sort({ 'ai_engineer.created_at': 1 }).lean() as unknown as EngineerTicket | null;
     },
-    findSummarizer: async excluded => {
+    findSummarizer: async (excluded, protocol) => {
       const now = Date.now(), policy = engineerPolicy(), canary = canarySelection(policy, now, excluded);
       if (canary === null) return null;
       const allowed = await catalog.readCatalog(policy.scope, now);
@@ -145,7 +150,10 @@ export function bridgeDependencies(): BridgeDependencies {
           { $or: allowed.entries.map(b => ({ 'ai_engineer.binding.binding_id': b.binding_id,
             'ai_engineer.binding.binding_version': b.binding_version, 'ai_engineer.binding.profile_id': b.profile_id })) },
           { $or: [{ 'ai_engineer.summarizer': null }, { 'ai_engineer.summarizer.until': { $lte: now } }] },
-          { 'ai_engineer.checks.facts': { $elemMatch: { observed_at: { $gte: now - ai.FACTS_MS } } } },
+          protocol === ai.TICKET_CONCLUSION_PROTOCOL
+            ? { 'ai_engineer.ticket_context': { $ne: null }, 'ai_engineer.checks': null }
+            : { 'ai_engineer.ticket_context': null,
+              'ai_engineer.checks.facts': { $elemMatch: { observed_at: { $gte: now - ai.FACTS_MS } } } },
           { $expr: { $and: [
             { $eq: [{ $ifNull: ['$ai_epoch', 0] }, '$ai_engineer.ticket_epoch'] },
             { $eq: [{ $ifNull: ['$assigned_to', null] }, '$ai_engineer.expected_owner'] },
@@ -164,41 +172,45 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
   const p = payload as Record<string, unknown>;
   ai.requireEngineer(p.deployment_scope === policy.scope, 'scope_denied');
   const central = ['claim-summarizer', 'summarizer-status', 'publish-conclusion', 'fail-conclusion'].includes(operation);
-  if (central) ai.requireEngineer(p.protocol === ai.CONCLUSION_PROTOCOL, 'protocol_denied');
+  if (central) ai.requireEngineer(p.protocol === ai.CONCLUSION_PROTOCOL || p.protocol === ai.TICKET_CONCLUSION_PROTOCOL, 'protocol_denied');
+  /** A task is served only under its own conclusion protocol; v1 consumers never see ticket context. */
+  const sameProtocol = (job: ai.EngineerTask) => ai.requireEngineer(ai.conclusionProtocolOf(job) === p.protocol, 'protocol_denied');
   if (operation === 'claim-summarizer') {
     ai.exact(p, ['deployment_scope', 'protocol', 'claim_id']); ai.uuid(p.claim_id);
     const prior = await d.findClaim(p.claim_id);
     if (prior) {
       const ticket = await d.store.read(prior.ticketId), job = ticket.ai_engineer;
       ai.requireEngineer(job && ai.current(job, ticket, policy), 'authority_changed');
+      sameProtocol(job);
       ai.canaryWindow(policy, now);
       await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
       ai.requireEngineer(job.summarizer?.claim_id === p.claim_id && job.summarizer.until > now
         && job.expires_at > now && job.state === 'summarizing', 'lease_stale');
       const projection = summarizerProjection(job, now);
       ai.requireEngineer(job.summarizer_snapshot_digest === projection.snapshot_digest, 'snapshot_changed');
-      return { protocol: ai.CONCLUSION_PROTOCOL, status: 'claimed', claim_id: p.claim_id,
+      return { protocol: p.protocol, status: 'claimed', claim_id: p.claim_id,
         lease_until: job.summarizer.until, ...projection, execution_allowed: false };
     }
     ai.canaryWindow(policy, now);
     const excluded: string[] = [];
     for (let attempt = 0; attempt < 5; attempt++) {
-      const ticket = await d.findSummarizer(excluded), job = ticket?.ai_engineer;
+      const ticket = await d.findSummarizer(excluded, p.protocol as string), job = ticket?.ai_engineer;
       if (!ticket || !job) break;
       excluded.push(job.request_id);
+      if (ai.conclusionProtocolOf(job) !== p.protocol) continue;
       if (!ai.current(job, ticket, policy)) { await d.store.repair(ticket.ticketId); continue; }
       try {
         await d.bindingAllowed(policy.scope, job.binding, now); (d.orgAllowed ?? requireOrgBinding)(ticket, job);
         const projection = summarizerProjection(job, now);
         const claimed = await d.store.claimSummarizer(ticket.ticketId, job.request_id, p.claim_id, projection.snapshot_digest);
-        return { protocol: ai.CONCLUSION_PROTOCOL, status: 'claimed', claim_id: p.claim_id,
+        return { protocol: p.protocol, status: 'claimed', claim_id: p.claim_id,
           lease_until: claimed.summarizer!.until, ...projection, execution_allowed: false };
       } catch (error) {
         if (!(error instanceof ai.EngineerError) || !['binding_unavailable', 'authority_changed', 'state_changed',
           'lease_busy', 'facts_stale'].includes(error.code)) throw error;
       }
     }
-    return { protocol: ai.CONCLUSION_PROTOCOL, status: 'idle', execution_allowed: false };
+    return { protocol: p.protocol, status: 'idle', execution_allowed: false };
   }
   if (['summarizer-status', 'publish-conclusion', 'fail-conclusion'].includes(operation)) {
     const base = ['deployment_scope', 'protocol', 'ticket_id', 'request_id', 'claim_id', 'revision',
@@ -211,6 +223,7 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
     ai.requireEngineer(job?.request_id === p.request_id && job.revision === p.revision
       && job.authority_digest === p.authority_digest && job.policy_fingerprint === p.policy_fingerprint,
     'result_binding_changed');
+    sameProtocol(job);
     // Accepted receipts are immutable. Recognize an exact replay before live
     // lease, catalog and facts checks so a lost response remains recoverable.
     if (operation === 'publish-conclusion' && exactConclusionReceipt(job, p.claim_id, p.snapshot_digest, p.result)) {
@@ -226,18 +239,18 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
       && projection.snapshot_digest === p.snapshot_digest, 'snapshot_changed');
     if (operation === 'summarizer-status') {
       const renewed = await d.store.renewSummarizer(Number(p.ticket_id), p.request_id, p.claim_id, p.snapshot_digest);
-      return { protocol: ai.CONCLUSION_PROTOCOL, status: renewed.state, eligible: true,
+      return { protocol: p.protocol, status: renewed.state, eligible: true,
         lease_until: renewed.summarizer!.until, task: publicEnvelope(renewed), snapshot_digest: p.snapshot_digest,
         execution_allowed: false };
     }
     if (operation === 'publish-conclusion') {
       const completed = await d.store.publishConclusion(Number(p.ticket_id), p.request_id, p.claim_id, p.result);
-      return { protocol: ai.CONCLUSION_PROTOCOL, status: completed.state, request_id: completed.request_id,
+      return { protocol: p.protocol, status: completed.state, request_id: completed.request_id,
         revision: completed.revision, snapshot_digest: p.snapshot_digest, execution_allowed: false };
     }
     ai.requireEngineer(p.code === 'model_unavailable' || p.code === 'model_output_invalid', 'failure_code_denied');
     const failed = await d.store.failConclusion(Number(p.ticket_id), p.request_id, p.claim_id, p.code);
-    return { protocol: ai.CONCLUSION_PROTOCOL, status: failed.state, request_id: failed.request_id,
+    return { protocol: p.protocol, status: failed.state, request_id: failed.request_id,
       revision: failed.revision, snapshot_digest: p.snapshot_digest, execution_allowed: false };
   }
   if (operation === 'publish-catalog') {

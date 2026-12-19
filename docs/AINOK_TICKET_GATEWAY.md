@@ -56,12 +56,45 @@ Reads use `tickets.context.read`.
 
 ## AI engineer stages and the audit outbox
 
-Every AI task transition (`ai.task_submitted`, `ai.checks_completed`, `ai.conclusion_created`, ...) first stores
+Every AI task transition (`ai.task_submitted`, `ai.checks_completed` for v1 only, `ai.conclusion_created`, ...) first stores
 `projection_pending`. The bridge hands out collector/summarizer work only when it is null. The standard
 `EngineerWorker.tick()` (`src/ai-engineer-worker.ts`, scheduled by `index.ts`) flushes it through
 `EngineerStore.repair()`: append the audit event, acknowledge, invalidate stale work. The gateway flushes its own
 `submit` immediately. Later stages wait for the worker tick, as in production. The Mongo suite runs the real
 `tick()` between stages.
+
+## Model context for a gateway handoff (`support-conclusion-v2`)
+
+No infrastructure collector exists for gateway tasks; none is started. Instead `ai_handoff` pins, on the server, an
+allowlisted snapshot of the ticket service into the task (`ai_engineer.ticket_context`,
+`support-ticket-context-v1`):
+- `ticket_status` (`open`/`waiting_user`);
+- `last_client_message` `{at, text}`, the latest `sender: user` message only: redacted with `redactEngineerText`
+  and the known bot secrets, control characters removed, at most 1000 characters; or `null`;
+- the fixed markers `source: support-ticket-service`, `untrusted_content: true`, `infrastructure_checked: false`;
+- `captured_at` equal to the task's `created_at`.
+
+No ticket number, client identity, names, staff messages, internal notes, routing or metadata is included. The
+context digest is part of `authority_digest`; the snapshot is never refreshed within a revision. A rework takes a
+fresh snapshot for the new revision and keeps `org_ref`.
+
+`input.history` stays `""`. The model sees `{input, ticket_context}` only through the **separate** protocol
+`support-conclusion-v2`:
+- Such a task is admitted directly in `summarizing` with `checks: null`. `claim-checks` never sees it. Collector
+  operations on it fail (`invalid_stage` / `lease_stale`).
+- `claim-summarizer` with `protocol: support-conclusion-v2` returns `{task, input, checks: null, ticket_context}`,
+  and `snapshot_digest = sha256(canonical({task, input, checks, ticket_context}))`.
+- A v1 claim never returns a v2 task, and v1 projections are byte-for-byte unchanged. Every v2 task operation
+  (`summarizer-status`, `publish-`/`fail-conclusion`, claim replay) requires its own protocol, otherwise
+  `protocol_denied`.
+- No facts exist, so `validateConclusion` admits no `verified_findings`: any evidence ref is `evidence_unknown`.
+- The AINOK2 local support host serves this queue only when its protected config sets
+  `"conclusion_protocol": "support-conclusion-v2"`. Without it the host claims v1, as before. The staff card's
+  technical section for such a task reads «Только данные заявки».
+
+`context.ai_engineer.evidence` states this for staff: `{source: "ticket_service_only", infrastructure_checked:
+false, context_captured_at}`. Telegram-created tasks show `{source: "host_checks"}`. Their v1 path, the policy
+fingerprint and the canary contract are unchanged.
 
 ## Binding (trusted private module, `organization_private_runtime_module`)
 

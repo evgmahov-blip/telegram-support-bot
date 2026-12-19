@@ -36,6 +36,7 @@ import * as ticketUi from '../../src/ticket-ui';
 import * as ticketState from '../../src/ticket-state';
 import * as db from '../../src/db';
 import * as team from '../../src/team';
+import * as ai from '../../src/ai-engineer';
 import http from 'http';
 import { spawn } from 'child_process';
 import { mountOrganizationRuntime } from '../../src/organization-runtime';
@@ -514,45 +515,48 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
       goal: 'Find why the router reboots', binding_id: 'synthetic-host', binding_version: 1 };
     const [h1, h2] = await Promise.all([call('ainok2:alice', ORG_A, id, 'actions', handoff), call('ainok2:alice', ORG_A, id, 'actions', handoff)]);
     const ok = [h1, h2].find((r) => r.status === 200)!;
-    expect(ok.body.ai_engineer.state).toBe('queued');
+    // Gateway tasks skip the collector: there is none on this path, so nothing infrastructure-related is claimed.
+    expect(ok.body.ai_engineer.state).toBe('summarizing');
+    expect(ok.body.ai_engineer.evidence).toMatchObject({ source: 'ticket_service_only', infrastructure_checked: false });
     const h3 = await call('ainok2:alice', ORG_A, id, 'actions', handoff);
     expect(h3.status).toBe(200); expect(h3.body.replayed).toBe(true);
     expect(h3.body.ai_engineer.request_id).toBe(ok.body.ai_engineer.request_id);
     const stored = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
     expect(stored.revision).toBe(1);
-    // Ticket text (with its secret-looking content) never enters the AI task snapshot.
+    // history stays empty; the server pins an allowlisted, redacted, untrusted ticket-service snapshot instead.
     expect(stored.input).toEqual({ goal: 'Find why the router reboots', history: '', feedback: '' });
+    expect(stored.checks).toBeNull();
+    expect(stored.ticket_context).toEqual({ schema: 'support-ticket-context-v1', source: 'support-ticket-service',
+      untrusted_content: true, infrastructure_checked: false, captured_at: stored.created_at, ticket_status: 'open',
+      last_client_message: { at: expect.any(Number), text: 'Router reboots nightly. [CREDENTIAL REDACTED]' } });
+    expect(JSON.stringify(stored)).not.toMatch(/hunter2|model number/);
 
-    // 2. AINOK2 worker side, via the bridge core. The collector never receives ticket text.
+    // 2. AINOK2 worker side, via the bridge core: no collector work, v1 never sees the task, v2 claims it.
     const d = bridgeDependencies(), scope = 'it-support-scope';
-    const claim = await executeBridge('claim-checks', { deployment_scope: scope, claim_id: randomUUID() }, d) as any;
-    expect(claim.task.ticket_id).toBe(id);
-    expect(JSON.stringify(claim)).not.toContain('Router reboots');
-    const now = Date.now();
-    await executeBridge('publish-checks', { deployment_scope: scope, ticket_id: id, request_id: claim.task.request_id, claim_id: claim.claim_id,
-      revision: 1, authority_digest: claim.task.authority_digest, policy_fingerprint: claim.task.policy_fingerprint,
-      result: { status: 'partial', facts: [{ ref: 'check-1', check_id: 'host-info-v1', observed_at: now,
-        values: { reachable: true, uptime_seconds: null } }], unknowns: ['uptime'], completed_at: now, execution_allowed: false } }, d);
-    // The checks transition leaves its audit outbox pending; the summarizer is not handed out until the
-    // standard AI engineer worker has flushed it (worker.tick -> store.repair -> emit + acknowledge).
-    const summarizerClaim = { deployment_scope: scope, protocol: 'support-conclusion-v1' };
-    expect((await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer.projection_pending.type).toBe('ai.checks_completed');
-    expect(await executeBridge('claim-summarizer', { ...summarizerClaim, claim_id: randomUUID() }, d)).toMatchObject({ status: 'idle' });
+    expect(await executeBridge('claim-checks', { deployment_scope: scope, claim_id: randomUUID() }, d)).toMatchObject({ status: 'idle' });
+    // The standard worker owns the admission audit outbox (already flushed by the gateway; the tick is a no-op then).
     await new EngineerWorker().tick();
-    const flushed = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
-    expect(flushed.projection_pending).toBeNull();
-    expect(flushed.state).toBe('summarizing');
-    expect(await db.AnalyticsEvent.countDocuments({ ticketId: id, type: 'ai.checks_completed' })).toBe(1);
-    const sum = await executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v1', claim_id: randomUUID() }, d) as any;
-    expect(sum.status).toBe('claimed');
+    expect(await db.AnalyticsEvent.countDocuments({ ticketId: id, type: 'ai.task_submitted' })).toBe(1);
+    expect(await executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v1', claim_id: randomUUID() }, d))
+      .toMatchObject({ protocol: 'support-conclusion-v1', status: 'idle' });
+    const sum = await executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v2', claim_id: randomUUID() }, d) as any;
+    expect([sum.status, sum.protocol, sum.task.ticket_id]).toEqual(['claimed', 'support-conclusion-v2', id]);
     expect(sum.input.history).toBe('');
-    expect(JSON.stringify(sum)).not.toMatch(/Router reboots nightly|hunter2/);
+    expect(sum.checks).toBeNull();
+    expect(sum.ticket_context).toEqual(stored.ticket_context);
+    expect(sum.snapshot_digest).toBe(ai.digest({ task: sum.task, input: sum.input, checks: null, ticket_context: sum.ticket_context }));
+    expect(JSON.stringify(sum)).not.toMatch(/hunter2|model number|Synthetic client|client-\d/);
     expect(sum.execution_allowed).toBe(false);
-    const binding = { deployment_scope: scope, protocol: 'support-conclusion-v1', ticket_id: id, request_id: sum.task.request_id,
+    const binding = { deployment_scope: scope, protocol: 'support-conclusion-v2', ticket_id: id, request_id: sum.task.request_id,
       claim_id: sum.claim_id, revision: 1, authority_digest: sum.task.authority_digest, policy_fingerprint: sum.task.policy_fingerprint,
       snapshot_digest: sum.snapshot_digest };
-    const result = { summary: 'Host reachable; reboot cause unknown.', verified_findings: [{ text: 'Host reachable', evidence_refs: ['check-1'] }],
-      hypotheses: ['Power instability'], unknowns: ['uptime'], recommended_next_steps: ['Ask for the power log'],
+    // The same task under the legacy protocol is refused; a claimed host fact that does not exist is refused.
+    await expect(executeBridge('summarizer-status', { ...binding, protocol: 'support-conclusion-v1' }, d)).rejects.toMatchObject({ code: 'protocol_denied' });
+    const invented = { summary: 'Host reachable.', verified_findings: [{ text: 'Host reachable', evidence_refs: ['check-1'] }],
+      hypotheses: [], unknowns: [], recommended_next_steps: [], customer_reply_draft: 'We are checking.' };
+    await expect(executeBridge('publish-conclusion', { ...binding, result: invented }, d)).rejects.toMatchObject({ code: 'evidence_unknown' });
+    const result = { summary: 'Client reports nightly reboots; nothing was checked.', verified_findings: [],
+      hypotheses: ['Power instability'], unknowns: ['No infrastructure diagnostics'], recommended_next_steps: ['Ask for the power log'],
       customer_reply_draft: 'We are checking the device; please share the power log.' };
     await executeBridge('publish-conclusion', { ...binding, result }, d);
     expect(await executeBridge('publish-conclusion', { ...binding, result }, d)).toMatchObject({ status: 'awaiting_operator' });
@@ -563,6 +567,9 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
     ctx = await context('ainok2:alice', ORG_A, id);
     expect(ctx.ai_engineer.state).toBe('awaiting_operator');
     expect(ctx.ai_engineer.customer_reply_draft).toEqual({ text: result.customer_reply_draft, sent_to_client: false });
+    // Another organization's staff can neither read the ticket nor its AI conclusion, via either organization path.
+    expect((await call('ainok2:carol', ORG_B, id, 'context')).status).toBe(404);
+    expect((await call('ainok2:carol', ORG_A, id, 'context')).status).toBe(403);
 
     // 3. Internal note + draft resolution from the conclusion, by the human owner.
     expect((await call('ainok2:alice', ORG_A, id, 'actions', { op: 'note', idempotency_key: randomUUID(),
@@ -616,18 +623,19 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
     expect((await call('ainok2:alice', ORG_A, id, 'actions', { op: 'ai_handoff', idempotency_key: randomUUID(), version: ctx.ticket.version,
       goal: 'check', binding_id: 'synthetic-host', binding_version: 1 })).status).toBe(200);
     const d = bridgeDependencies();
-    const claim = await executeBridge('claim-checks', { deployment_scope: 'it-support-scope', claim_id: randomUUID() }, d) as any;
-    expect(claim.task.ticket_id).toBe(id);
+    const claim = await executeBridge('claim-summarizer', { deployment_scope: 'it-support-scope', protocol: 'support-conclusion-v2',
+      claim_id: randomUUID() }, d) as any;
+    expect([claim.status, claim.task.ticket_id]).toEqual(['claimed', id]);
     ctx = await context('ainok2:alice', ORG_A, id);
     const bob = ctx.colleagues.find((c: any) => c.name === 'Bob');
     expect((await call('ainok2:alice', ORG_A, id, 'actions',
       { op: 'transfer', idempotency_key: randomUUID(), version: ctx.ticket.version, target: bob.ref })).status).toBe(200);
-    const now = Date.now();
-    await expect(executeBridge('publish-checks', { deployment_scope: 'it-support-scope', ticket_id: id, request_id: claim.task.request_id,
-      claim_id: claim.claim_id, revision: 1, authority_digest: claim.task.authority_digest, policy_fingerprint: claim.task.policy_fingerprint,
-      result: { status: 'partial', facts: [{ ref: 'check-1', check_id: 'host-info-v1', observed_at: now,
-        values: { reachable: true, uptime_seconds: null } }], unknowns: [], completed_at: now, execution_allowed: false } }, d))
-      .rejects.toMatchObject({ code: expect.any(String) });
+    await expect(executeBridge('publish-conclusion', { deployment_scope: 'it-support-scope', protocol: 'support-conclusion-v2',
+      ticket_id: id, request_id: claim.task.request_id, claim_id: claim.claim_id, revision: 1, authority_digest: claim.task.authority_digest,
+      policy_fingerprint: claim.task.policy_fingerprint, snapshot_digest: claim.snapshot_digest,
+      result: { summary: 'late', verified_findings: [], hypotheses: [], unknowns: [], recommended_next_steps: [],
+        customer_reply_draft: 'late' } }, d)).rejects.toMatchObject({ code: 'authority_changed' });
+    expect((await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer.conclusion).toBeNull();
     expect((await db.getTicketById(id, null))!.assigned_to).toBe(STAFF.bob);
   });
 
@@ -644,32 +652,25 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
     const d = bridgeDependencies(), scope = 'it-support-scope';
     const denied = { code: 'binding_unavailable' };
     try {
-      // 1. Queued: the organization's entry is removed -> the job is not handed out (no facts collection).
+      // 1. Admitted: the organization's entry is removed -> the job is not handed out to any runner.
       live.staffAiBindings = { ...granted, [ORG_A]: [] };
-      expect(await executeBridge('claim-checks', { deployment_scope: scope, claim_id: randomUUID() }, d)).toMatchObject({ status: 'idle' });
-      expect(await job()).toMatchObject({ state: 'queued', collector: null });
+      expect(await executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v2', claim_id: randomUUID() }, d))
+        .toMatchObject({ status: 'idle' });
+      expect(await job()).toMatchObject({ state: 'summarizing', summarizer: null });
       // 2. Re-granted: legitimate progress up to a summarizer claim.
       live.staffAiBindings = granted;
-      const claim = await executeBridge('claim-checks', { deployment_scope: scope, claim_id: randomUUID() }, d) as any;
-      expect(claim.task.ticket_id).toBe(id);
-      const now = Date.now();
-      await executeBridge('publish-checks', { deployment_scope: scope, ticket_id: id, request_id: claim.task.request_id,
-        claim_id: claim.claim_id, revision: 1, authority_digest: claim.task.authority_digest, policy_fingerprint: claim.task.policy_fingerprint,
-        result: { status: 'partial', facts: [{ ref: 'check-1', check_id: 'host-info-v1', observed_at: now,
-          values: { reachable: true, uptime_seconds: null } }], unknowns: [], completed_at: now, execution_allowed: false } }, d);
-      await new EngineerWorker().tick();
       const claimId = randomUUID();
-      const sum = await executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v1', claim_id: claimId }, d) as any;
+      const sum = await executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v2', claim_id: claimId }, d) as any;
       expect([sum.status, sum.task.ticket_id]).toEqual(['claimed', id]);
       // 3. In flight: a new protected binding without this entry -> no heartbeat, no projection replay, no publication.
       live.staffAiBindings = { [ORG_A]: [{ binding_id: 'other-host', binding_version: 1 }], [ORG_B]: granted[ORG_B] };
-      const binding = { deployment_scope: scope, protocol: 'support-conclusion-v1', ticket_id: id, request_id: sum.task.request_id,
+      const binding = { deployment_scope: scope, protocol: 'support-conclusion-v2', ticket_id: id, request_id: sum.task.request_id,
         claim_id: claimId, revision: 1, authority_digest: sum.task.authority_digest, policy_fingerprint: sum.task.policy_fingerprint,
         snapshot_digest: sum.snapshot_digest };
-      const result = { summary: 'Host reachable.', verified_findings: [{ text: 'Host reachable', evidence_refs: ['check-1'] }],
+      const result = { summary: 'Nothing checked.', verified_findings: [],
         hypotheses: [], unknowns: [], recommended_next_steps: [], customer_reply_draft: 'We are checking.' };
       await expect(executeBridge('summarizer-status', binding, d)).rejects.toMatchObject(denied);
-      await expect(executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v1', claim_id: claimId }, d))
+      await expect(executeBridge('claim-summarizer', { deployment_scope: scope, protocol: 'support-conclusion-v2', claim_id: claimId }, d))
         .rejects.toMatchObject(denied);
       await expect(executeBridge('publish-conclusion', { ...binding, result }, d)).rejects.toMatchObject(denied);
       // 4. Map unavailable (malformed protected binding): still fail closed.
