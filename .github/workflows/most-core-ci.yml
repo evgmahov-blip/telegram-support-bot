@@ -155,6 +155,11 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Validate deployment configuration and preserved regressions
         run: npm test -- test/vm3902-packaging.test.ts test/vm3902-app-rollout.test.ts test/logger-readonly.test.ts
+      # Real `docker compose config` (render only; nothing is built, pulled or started).
+      - name: App-only rollout against real docker compose config
+        env:
+          REQUIRE_DOCKER_COMPOSE: '1'
+        run: npm test -- test/vm3902-app-rollout.compose.test.ts
 
   docker-validation:
     runs-on: ubuntu-latest

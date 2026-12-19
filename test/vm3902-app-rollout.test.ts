@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as YAML from 'yaml';
 const rollout = require('../deploy/vm3902/app-rollout.cjs');
 const {validateManifest, effectiveMounts, verifyModels, verifyImages, verifyContainer, verifyUnit, verifyEnvironment,
-  renderDropIn, LAYER, IMAGE_ENV} = rollout;
+  renderDropIn, LAYER, IMAGE_ENV, DROPIN} = rollout;
 
 const root = path.resolve(__dirname, '..');
 const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
@@ -184,17 +184,38 @@ describe('VM3902 app-only rollout layer', () => {
     expect(() => renderDropIn(m, 'relative.json')).toThrow('absolute');
   });
 
-  test('check-unit compares systemctl show output to the exact live or candidate command', () => {
+  test('check-unit: exact current/candidate unit after daemon-reload; rollback leaves no candidate-only ExecStartPre', () => {
     const m = validateManifest(example());
-    const show = (argv: string) => `{ path=/usr/bin/docker ; argv[]=${argv} ; ignore_errors=no ; start_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`;
+    const exec = (argv: string) => `{ path=${argv.split(' ')[0]} ; argv[]=${argv} ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }`;
     const live = `/usr/bin/docker compose ${m.compose_global_args.join(' ')} ${m.up_args.join(' ')}`;
     const cand = `/usr/bin/docker compose ${m.compose_global_args.join(' ')} --file ${LAYER} ${m.up_args.join(' ')}`;
-    expect(() => verifyUnit(m, show(live), 'current')).not.toThrow();
-    expect(() => verifyUnit(m, show(cand), 'candidate')).not.toThrow();
-    expect(() => verifyUnit(m, show(live), 'candidate')).toThrow('ExecStart differs');
-    expect(() => verifyUnit(m, show(cand), 'current')).toThrow('ExecStart differs');
-    expect(() => verifyUnit(m, show(live.replace(' --no-deps', '')), 'current')).toThrow('ExecStart differs');
-    expect(() => verifyUnit(m, show(live) + show(live), 'current')).toThrow('exactly one');
+    const existingPre = ['/usr/bin/docker network inspect tg_support_bot_internal', '/usr/bin/node /opt/x/check-workspace.cjs'];
+    const verifyPre = '/usr/bin/node deploy/vm3902/app-rollout.cjs verify /root/rollout/manifest.json';
+    const liveEnv = Object.entries(m.environment).map(([k, v]) => `${k}=${v}`).join(' ');
+    const dropIns = '/etc/systemd/system/most-support-bot.service.d/65-org.conf /etc/systemd/system/most-support-bot.service.d/66-tickets.conf /etc/systemd/system/most-support-bot.service.d/67-workspace.conf';
+    const show = (o: {pre?: string[]; start?: string; env?: string; dropIns?: string} = {}) => [
+      ...(o.pre ?? existingPre).map(p => `ExecStartPre=${exec(p)}`),
+      `ExecStart=${exec(o.start ?? live)}`, `Environment=${o.env ?? liveEnv}`, `DropInPaths=${o.dropIns ?? dropIns}`, ''].join('\n');
+    const candidate = {pre: [...existingPre, verifyPre], start: cand, env: `${liveEnv} ${IMAGE_ENV}=${m.candidate_image.ref}`,
+      dropIns: `${dropIns} /etc/systemd/system/most-support-bot.service.d/${DROPIN}`};
+
+    expect(() => verifyUnit(m, show(), 'current')).not.toThrow();
+    expect(() => verifyUnit(m, show(candidate), 'candidate')).not.toThrow();
+    // Rollback after daemon-reload: any remnant of the candidate drop-in fails `check-unit current`.
+    for (const remnant of [{pre: candidate.pre}, {env: candidate.env}, {dropIns: candidate.dropIns}, {start: cand}]) {
+      expect(() => verifyUnit(m, show(remnant), 'current')).toThrow(/candidate-only|ExecStart differs/);
+    }
+    // Candidate must be loaded exactly as rendered.
+    for (const broken of [{...candidate, pre: existingPre}, {...candidate, pre: [verifyPre, ...existingPre]},
+      {...candidate, pre: [...existingPre, verifyPre, verifyPre]}, {...candidate, env: liveEnv},
+      {...candidate, env: `${liveEnv} ${IMAGE_ENV}=${m.current_image.ref}`}, {...candidate, dropIns}]) {
+      expect(() => verifyUnit(m, show(broken), 'candidate')).toThrow('candidate drop-in');
+    }
+    expect(() => verifyUnit(m, show({start: live.replace(' --no-deps', '')}), 'current')).toThrow('ExecStart differs');
+    expect(() => verifyUnit(m, show() + `ExecStart=${exec(live)}\n`, 'current')).toThrow('ExecStart differs');
+    // A bare `--value` capture or a missing property cannot pass.
+    expect(() => verifyUnit(m, exec(live), 'current')).toThrow('unit capture');
+    expect(() => verifyUnit(m, show().replace(/^DropInPaths=.*$/m, ''), 'current')).toThrow('unit capture');
   });
 
   test('ExecStartPre verify requires the unit environment to equal the manifest', () => {
@@ -215,7 +236,10 @@ describe('VM3902 app-only rollout layer', () => {
     expect(() => verifyContainer(m, fakeDocker(m, {container: container(m.candidate_image.id, m.mounts.slice(1))}).docker, 'candidate')).toThrow('mounts');
     expect(() => verifyContainer(m, fakeDocker(m, {ps: 'a\nb\n', container: container(m.candidate_image.id)}).docker, 'candidate')).toThrow('exactly one');
     const {calls, docker} = fakeDocker(m, {container: container(m.candidate_image.id)});
-    verifyContainer(m, docker, 'candidate');
-    expect(calls.map(c => c[0])).toEqual(['ps', 'inspect']); // no start/stop/up/rm
+    rollout.postcheck(m, docker, 'candidate');
+    expect(calls.map(c => c[0])).toEqual(['ps', 'inspect', 'image', 'image']); // read-only: no start/stop/up/rm/tag/pull
+    // A tag moved during the window fails the postcheck even when the running container is right.
+    const moved = {[m.current_image.ref]: 'sha256:' + '3'.repeat(64), [m.candidate_image.ref]: m.candidate_image.id};
+    expect(() => rollout.postcheck(m, fakeDocker(m, {ids: moved, container: container(m.candidate_image.id)}).docker, 'candidate')).toThrow('pinned image id');
   });
 });

@@ -53,14 +53,21 @@ The manifest is root-owned and must not be group- or other-writable. It contains
   - `Environment=SUPPORTBOT_APP_IMAGE=<candidate ref>`;
   - an appended `ExecStartPre` (existing checks are not reset);
   - `ExecStart` and `ExecStop` set to the identical live commands with one extra `--file` layer.
-- **`check-unit current|candidate`:** reads `systemctl show -p ExecStart --value` from stdin. It requires exactly the
-  live command, or exactly the live command plus the layer.
+- **`check-unit current|candidate`:** reads `systemctl show most-support-bot.service -p ExecStartPre -p ExecStart -p Environment -p DropInPaths` from stdin. All four properties must be present.
+  - `current`: ExecStart is exactly the live command, and no candidate-only setting is loaded: no `app-rollout.cjs`
+    ExecStartPre, no `SUPPORTBOT_APP_IMAGE`, no `68-app-image.conf`.
+  - `candidate`: ExecStart is the live command plus the layer, the drop-in is loaded, the image variable equals the
+    manifest, and the verify ExecStartPre is appended last.
+  - Run it after every `daemon-reload`.
 - **`postcheck current|candidate`:** read-only `docker ps`/`inspect`. It checks one service container, the expected
-  image ID and exactly the manifest mounts.
+  image ID and exactly the manifest mounts, and re-checks that both image refs still resolve to their pinned IDs.
+- **Tag race:** no tag, retag, pull, load or image removal is allowed during the window. IDs are verified before
+  (`plan`, `verify`) and after (`postcheck`). There are no new image paths or secrets.
 
 ## Procedure (operator, approved window; root; `cd /opt/most-support-bot`)
 
 ```sh
+set -eu   # stop at the first failed check
 umask 077
 D=/root/most-support-bot-app-rollout; install -d -m 0700 "$D"
 # 0. Candidate image: built and reviewed from the exact candidate SHA elsewhere, loaded with `docker load`.
@@ -68,20 +75,20 @@ D=/root/most-support-bot-app-rollout; install -d -m 0700 "$D"
 docker inspect --format '{{.Image}}' most-support-bot-supportbot-1
 docker image inspect --format '{{.Id}}' <current-ref> <candidate-ref>
 # 1. Capture the live unit (non-secret) and write $D/manifest.json (root 0600) from it and from `docker inspect` Mounts.
-systemctl show most-support-bot.service -p ExecStart --value > "$D/execstart.before"
+systemctl show most-support-bot.service -p ExecStartPre -p ExecStart -p Environment -p DropInPaths > "$D/unit.before"
 systemctl show most-support-bot.service -p Environment --value      # copy only non-secret interpolation values
 systemctl show most-support-bot.service -p DropInPaths --value > "$D/dropins.before"
 # 2. Add the two new files to the live tree (additive; no existing file changes).
 install -m 0644 <reviewed-tree>/deploy/vm3902/app-rollout.cjs deploy/vm3902/app-rollout.cjs
 install -m 0644 <reviewed-tree>/deploy/vm3902/compose.app-image.yaml deploy/vm3902/compose.app-image.yaml
 # 3. Read-only proofs.
-node deploy/vm3902/app-rollout.cjs check-unit "$D/manifest.json" current < "$D/execstart.before"
+node deploy/vm3902/app-rollout.cjs check-unit "$D/manifest.json" current < "$D/unit.before"
 node deploy/vm3902/app-rollout.cjs plan "$D/manifest.json"
 node deploy/vm3902/app-rollout.cjs render-dropin "$D/manifest.json" > "$D/68-app-image.conf"
 # 4. Switch (separately approved). The name must sort after every existing drop-in (65/66/67).
 install -m 0644 "$D/68-app-image.conf" /etc/systemd/system/most-support-bot.service.d/68-app-image.conf
 systemctl daemon-reload
-systemctl show most-support-bot.service -p ExecStart --value | node deploy/vm3902/app-rollout.cjs check-unit "$D/manifest.json" candidate
+systemctl show most-support-bot.service -p ExecStartPre -p ExecStart -p Environment -p DropInPaths | node deploy/vm3902/app-rollout.cjs check-unit "$D/manifest.json" candidate
 systemctl restart most-support-bot.service       # existing ExecStartPre checks + app-rollout verify run first
 node deploy/vm3902/app-rollout.cjs postcheck "$D/manifest.json" candidate
 ```
@@ -98,11 +105,13 @@ After the switch, run the bounded smoke checks without client notifications:
 ## Rollback (original image, standard mechanism)
 
 ```sh
+set -eu   # do not restart if check-unit current fails
 rm /etc/systemd/system/most-support-bot.service.d/68-app-image.conf
 systemctl daemon-reload
-systemctl show most-support-bot.service -p ExecStart --value | node deploy/vm3902/app-rollout.cjs check-unit "$D/manifest.json" current
+# Mandatory: proves that no candidate-only ExecStartPre, image variable or drop-in survived the reload.
+systemctl show most-support-bot.service -p ExecStartPre -p ExecStart -p Environment -p DropInPaths | node deploy/vm3902/app-rollout.cjs check-unit "$D/manifest.json" current
 systemctl restart most-support-bot.service
-node deploy/vm3902/app-rollout.cjs postcheck "$D/manifest.json" current
+node deploy/vm3902/app-rollout.cjs postcheck "$D/manifest.json" current   # mandatory, read-only
 ```
 
 - Removing the drop-in restores the exact previous ExecStart. The chain then renders the original image ref, which

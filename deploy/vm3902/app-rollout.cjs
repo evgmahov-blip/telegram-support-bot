@@ -151,16 +151,45 @@ function verifyContainer(m, docker, which) {
   if (!sameMounts(mounts, m.mounts)) fail('running container mounts differ from the manifest');
 }
 
-/** argv of `systemctl show UNIT -p ExecStart --value` output; exactly one command expected. */
-function parseExecStart(text) {
-  const all = [...String(text).matchAll(/argv\[\]=([^;]*) ;/g)];
-  if (all.length !== 1) fail('expected exactly one ExecStart command');
-  return all[0][1].trim().split(/\s+/);
+/** After a switch or rollback: the running container, then both tags still on their pinned IDs (no tag race). */
+function postcheck(m, docker, which) { verifyContainer(m, docker, which); verifyImages(m, docker); }
+
+const DROPIN = '68-app-image.conf';
+const UNIT_PROPS = ['ExecStartPre', 'ExecStart', 'Environment', 'DropInPaths'];
+/**
+ * Parses `systemctl show UNIT -p ExecStartPre -p ExecStart -p Environment -p DropInPaths` (after daemon-reload).
+ * Every property must be present, so a truncated or wrong capture cannot pass.
+ */
+function parseUnitShow(text) {
+  const props = Object.fromEntries(UNIT_PROPS.map(k => [k, []]));
+  for (const line of String(text).split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0 && line.slice(0, at) in props) props[line.slice(0, at)].push(line.slice(at + 1));
+  }
+  if (UNIT_PROPS.some(k => !props[k].length)) fail('unit capture must include ExecStartPre, ExecStart, Environment and DropInPaths');
+  const argv = lines => lines.flatMap(l => [...l.matchAll(/argv\[\]=([^;]*) ;/g)].map(x => x[1].trim().split(/\s+/)));
+  return {pre: argv(props.ExecStartPre), start: argv(props.ExecStart),
+    env: props.Environment.join(' ').split(/\s+/).filter(Boolean), dropIns: props.DropInPaths.join(' ').split(/\s+/).filter(Boolean)};
 }
+function parseExecStart(text) { return parseUnitShow(text).start; }
+/**
+ * current: exactly the live ExecStart, and nothing of the app-rollout drop-in remains (no verify ExecStartPre,
+ * no SUPPORTBOT_APP_IMAGE, no 68-app-image.conf). candidate: the live ExecStart plus one --file layer, the drop-in
+ * loaded, the image variable equal to the manifest, and the verify ExecStartPre appended last.
+ */
 function verifyUnit(m, text, which, dockerBin = m.docker_bin || '/usr/bin/docker') {
+  const unit = parseUnitShow(text);
   const want = [dockerBin, ...liveCommand(m, which === 'candidate').start];
-  const got = parseExecStart(text);
-  if (got.length !== want.length || got.some((a, i) => a !== want[i])) fail('ExecStart differs from the expected live command');
+  if (unit.start.length !== 1 || unit.start[0].join(' ') !== want.join(' ')) fail('ExecStart differs from the expected live command');
+  const verifies = unit.pre.filter(a => a.some(t => t.endsWith('app-rollout.cjs')));
+  const images = unit.env.filter(e => e.startsWith(IMAGE_ENV + '='));
+  const loaded = unit.dropIns.filter(p => path.basename(p) === DROPIN);
+  if (which === 'current') {
+    if (verifies.length || images.length || loaded.length) fail('candidate-only drop-in settings are still loaded');
+  } else if (verifies.length !== 1 || unit.pre[unit.pre.length - 1] !== verifies[0] || verifies[0][verifies[0].length - 2] !== 'verify' ||
+             images.length !== 1 || images[0] !== `${IMAGE_ENV}=${m.candidate_image.ref}` || loaded.length !== 1) {
+    fail('candidate drop-in is not loaded exactly as rendered');
+  }
 }
 
 function renderDropIn(m, manifestPath, dockerBin = m.docker_bin || '/usr/bin/docker', nodeBin = m.node_bin || '/usr/bin/node') {
@@ -200,7 +229,7 @@ function verifyEnvironment(m, env) {
 }
 
 module.exports = {validateManifest, effectiveMounts, diffPaths, verifyModels, verifyImages, verifyContainer,
-  verifyUnit, verifyEnvironment, parseExecStart, renderDropIn, liveCommand, LAYER, IMAGE_ENV, SCHEMA};
+  verifyUnit, postcheck, verifyEnvironment, parseExecStart, parseUnitShow, renderDropIn, liveCommand, realDocker, LAYER, IMAGE_ENV, SCHEMA, DROPIN};
 
 if (require.main === module) {
   const [action, manifestPath, which, ...extra] = process.argv.slice(2);
@@ -220,10 +249,10 @@ if (require.main === module) {
       console.log('app-rollout verify: passed (values omitted)');
     } else if (action === 'check-unit' && ['candidate', 'current'].includes(which)) {
       verifyUnit(m, fs.readFileSync(0, 'utf8'), which);
-      console.log(`app-rollout check-unit: ExecStart is the expected ${which} command`);
+      console.log(`app-rollout check-unit: unit is exactly the ${which} configuration`);
     } else if (action === 'postcheck' && ['candidate', 'current'].includes(which)) {
-      verifyContainer(m, docker, which);
-      console.log(`app-rollout postcheck: one container, ${which} image id, manifest mounts`);
+      postcheck(m, docker, which);
+      console.log(`app-rollout postcheck: one container, ${which} image id, manifest mounts, image tags unchanged`);
     } else fail('usage');
   } catch (e) {
     // Foreign errors (docker, JSON parsing) may quote rendered values; print only our own fixed messages.
