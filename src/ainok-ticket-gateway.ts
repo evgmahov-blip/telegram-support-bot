@@ -16,6 +16,7 @@ import { engineerPolicy } from './ai-engineer-bridge';
 import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { refreshStaffCard } from './ticket-ui';
 import { orgBindingAllowed, parseOrgAiBindings, type OrgAiBindings } from './ainok-org-ai-bindings';
+import { MANUAL_MESSENGER, MANUAL_USER_PREFIX } from './manual-ticket-guard';
 
 /**
  * AINOK2 -> support-bot ticket operations on the one existing MongoDB ticket system.
@@ -273,7 +274,7 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
   }
 
   async function execute(op: Operation, staff: string, principal: string, key: string, ticket: db.ISupportee, body: ActionRequest,
-    org: OrgRef) {
+    org: OrgRef, admittedRequestId?: string) {
     const id = ticket.ticketId, version = body.version;
     const local = derivedUuid('ainok-ticket-op', principal, key);
     const board = (extra: Record<string, unknown>) => boardRequest(staff, { ...extra, id, version, key: local, actor: staffRef(staff) });
@@ -299,7 +300,8 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       const input = ai.snapshotInput(body.goal, '', '');
       const ticketContext = await captureTicketContext(ticket);
       const current = (await store.read(id)).ai_engineer;
-      const request_id = derivedUuid('ainok-ai-request', principal, key);
+      // The Telegram canary entry carries the owner-admitted request id; the signed channel derives it from its key.
+      const request_id = admittedRequestId ?? derivedUuid('ainok-ai-request', principal, key);
       const task_id = current ? current.task_id : derivedUuid('ainok-ai-task', principal, key);
       // The task carries its OrgRef: the bridge rechecks it against the ticket and staffAiBindings on every step.
       let job = await store.submit(id, staff, binding, input, { task_id, request_id }, undefined, org, ticketContext);
@@ -329,58 +331,40 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     return { message, ticket_id: id, number: `#T${String(id).padStart(6, '0')}`, client_notified: false };
   }
 
-  router.get(PATH, async (req: any, res: any) => {
+  /** Durable ledger, then the effect: one result per (principal, idempotency key), shared by every authenticated entry. */
+  async function perform(a: Awaited<ReturnType<typeof authorize>>, body: ActionRequest, admittedRequestId?: string)
+    : Promise<{ status: number; json: Record<string, unknown> }> {
+    const op = body.op;
+    const rkey = admittedRequestId ?? receiptKey(op, a.principal, body.idempotency_key);
+    let ledgerKey: string | null = digest([a.principal, body.idempotency_key]);
+    const ledger_id = ledgerKey;
+    const requestDigest = digest([a.org, a.ticket.ticketId, body]);
     try {
-      const a = await authorize(await authenticate(req), 'tickets.context.read');
-      if (Object.keys(req.query).length || a.raw.length) deny(400, 'invalid request');
-      res.json(await context(a.staff, a.ticket, a.org, a.principal));
-    } catch (error) { respond(res, error); }
-  });
-
-  router.post(PATH, async (req: any, res: any) => {
-    let ledgerKey: string | null = null;
-    try {
-      if (!PATH.exec(req.path) || PATH.exec(req.path)![3] !== 'actions' || Object.keys(req.query).length) deny(404, 'not found');
-      // 1. Authenticate the exact bytes. 2. Validate every field. Neither touches RBAC, the ledger or the ticket.
-      const auth = await authenticate(req);
-      let body: ActionRequest;
-      try { body = validateAction(JSON.parse(auth.raw.toString('utf8'))); }
-      catch (error) {
-        return res.status(400).json({ schema_version: 1, error: 'invalid_request',
-          field: error instanceof InvalidRequest ? error.field : 'body' });
-      }
-      const op = body.op;
-      // 3. Authorize this exact operation now (also on every replay: current RBAC wins over stored results).
-      const a = await authorize(auth, OPERATION_PERMISSIONS[op]);
-      // 4. Ledger, then the effect.
-      ledgerKey = digest([a.principal, body.idempotency_key]);
-      const ledger_id = ledgerKey;
-      const requestDigest = digest([a.org, a.ticket.ticketId, body]);
-      try {
-        await AinokTicketOperation.create({ _id: ledgerKey, principal_ref: a.principal, org_id: a.org.id, ticket_id: a.ticket.ticketId,
-          op, request_digest: requestDigest, receipt_key: receiptKey(op, a.principal, body.idempotency_key), state: 'pending',
-          created_at: new Date() });
-      } catch (err) {
-        ledgerKey = null;
-        if ((err as { code?: number }).code !== 11000) throw err;
-        const prior = await AinokTicketOperation.findById(ledger_id).lean();
-        if (!prior || prior.request_digest !== requestDigest) return deny(409, 'idempotency_key_conflict');
-        // An outcome that was never recorded is UNKNOWN: report it with its ledger id, never repeat the effect.
-        // Only this key's own immutable receipt may prove it applied (read-only; the ledger stays pending).
-        if (prior.state === 'pending') {
-          const receipt = await receiptOf(op, a.ticket.ticketId, a.staff, receiptKey(op, a.principal, body.idempotency_key));
-          if (receipt?.applied) {
-            return res.status(200).json({ schema_version: 1, op, ticket_id: a.ticket.ticketId, ledger_id, replayed: true, recovered: true, receipt });
-          }
-          return res.status(409).json({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id, ...(receipt ? { receipt } : {}) });
+      await AinokTicketOperation.create({ _id: ledgerKey, principal_ref: a.principal, org_id: a.org.id, ticket_id: a.ticket.ticketId,
+        op, request_digest: requestDigest, receipt_key: rkey, state: 'pending',
+        created_at: new Date() });
+    } catch (err) {
+      ledgerKey = null;
+      if ((err as { code?: number }).code !== 11000) throw err;
+      const prior = await AinokTicketOperation.findById(ledger_id).lean();
+      if (!prior || prior.request_digest !== requestDigest) return deny(409, 'idempotency_key_conflict');
+      // An outcome that was never recorded is UNKNOWN: report it with its ledger id, never repeat the effect.
+      // Only this key's own immutable receipt may prove it applied (read-only; the ledger stays pending).
+      if (prior.state === 'pending') {
+        const receipt = await receiptOf(op, a.ticket.ticketId, a.staff, rkey);
+        if (receipt?.applied) {
+          return { status: 200, json: { schema_version: 1, op, ticket_id: a.ticket.ticketId, ledger_id, replayed: true, recovered: true, receipt } };
         }
-        // Deterministic: the recorded status and body, whatever the ticket looks like now.
-        return res.status(prior.status || 200).json({ ...(prior.result as object), replayed: true });
+        return { status: 409, json: { schema_version: 1, error: 'operation_outcome_unknown', ledger_id, ...(receipt ? { receipt } : {}) } };
       }
+      // Deterministic: the recorded status and body, whatever the ticket looks like now.
+      return { status: prior.status || 200, json: { ...(prior.result as object), replayed: true } };
+    }
+    try {
       let status = 200, result: Record<string, unknown>;
       try {
         result = { schema_version: 1, op, ticket_id: a.ticket.ticketId, ledger_id,
-          ...(await execute(op, a.staff, a.principal, body.idempotency_key, a.ticket, body, a.org)) };
+          ...(await execute(op, a.staff, a.principal, body.idempotency_key, a.ticket, body, a.org, admittedRequestId)) };
       } catch (error) {
         // Deterministic refusals of the delegated service (its own CAS/authority checks) are recorded exactly and
         // replayed unchanged. close may refuse after saving its resolution version: `resolution_saved` says so exactly.
@@ -395,15 +379,105 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       await AinokTicketOperation.updateOne({ _id: ledgerKey, state: 'pending' },
         { $set: { state: status === 200 ? 'done' : 'rejected', status, result, finished_at: new Date() } });
       ledgerKey = null;
-      return res.status(status).json(result);
+      return { status, json: result };
     } catch (error) {
       // After the ledger write, any other failure leaves the effect uncertain: say so, keep the record pending.
-      if (ledgerKey) return res.status(503).json({ schema_version: 1, error: 'operation_outcome_unknown', ledger_id: ledgerKey });
-      respond(res, error);
+      if (ledgerKey) return { status: 503, json: { schema_version: 1, error: 'operation_outcome_unknown', ledger_id: ledgerKey } };
+      throw error;
     }
+  }
+
+  router.get(PATH, async (req: any, res: any) => {
+    try {
+      const a = await authorize(await authenticate(req), 'tickets.context.read');
+      if (Object.keys(req.query).length || a.raw.length) deny(400, 'invalid request');
+      res.json(await context(a.staff, a.ticket, a.org, a.principal));
+    } catch (error) { respond(res, error); }
   });
+
+  router.post(PATH, async (req: any, res: any) => {
+    try {
+      if (!PATH.exec(req.path) || PATH.exec(req.path)![3] !== 'actions' || Object.keys(req.query).length) deny(404, 'not found');
+      // 1. Authenticate the exact bytes. 2. Validate every field. Neither touches RBAC, the ledger or the ticket.
+      const auth = await authenticate(req);
+      let body: ActionRequest;
+      try { body = validateAction(JSON.parse(auth.raw.toString('utf8'))); }
+      catch (error) {
+        return res.status(400).json({ schema_version: 1, error: 'invalid_request',
+          field: error instanceof InvalidRequest ? error.field : 'body' });
+      }
+      const op = body.op;
+      // 3. Authorize this exact operation now (also on every replay: current RBAC wins over stored results).
+      const a = await authorize(auth, OPERATION_PERMISSIONS[op]);
+      // 4. Ledger, then the effect.
+      const r = await perform(a, body);
+      return res.status(r.status).json(r.json);
+    } catch (error) { respond(res, error); }
+  });
+  /**
+   * Telegram-authenticated entry for the ONE admitted canary v2 handoff. No HTTP route: the bot calls it from a staff
+   * callback. The actor is the Telegram-verified sender (ctx.from.id) of that update, mapped through the same trusted
+   * staffPrincipals map; it is never read from a request, a host file or another session. Then exactly the signed
+   * channel's checks (central RBAC for tickets.ai_handoff.write on the ticket's own OrgRef, bot staff registry, exact
+   * organization, visibility), the same ledger and the same ai_handoff effect, under the admission's request id.
+   */
+  async function telegramCanaryHandoff(telegramId: string, ticketId: number, versionTag: string) {
+    if (!/^\d{1,20}$/.test(telegramId) || !Number.isSafeInteger(ticketId) || ticketId < 1) deny(403, 'forbidden');
+    const admission = ai.canaryWindow(engineerPolicy(), Date.now());   // throws outside a valid canary window
+    // Canary only, the exact admitted ticket and the exact admitted Telegram actor.
+    if (!admission || admission.ticket_id !== ticketId || admission.requested_by !== telegramId) deny(403, 'forbidden');
+    const mapped = [...principals].filter(([, tg]) => tg === telegramId).map(([p]) => p);
+    if (mapped.length !== 1) deny(403, 'forbidden');                  // unmapped or ambiguous: no delegation
+    // The button is bound to THIS admission before anything else, replay included: a button shown under an earlier
+    // admission of the same ticket (same ticket state) never starts the request of a newer one.
+    if (typeof versionTag !== 'string' || !/^[0-9a-f]{32}$/.test(versionTag)
+      || versionTag.slice(0, 16) !== telegramAdmissionTag(admission.request_id)) {
+      throw new WorkError('Заявка изменилась. Обновите карточку.');
+    }
+    const ticket = await db.getTicketById(ticketId, null);
+    let org: OrgRef;
+    try { org = parseOrgRef((ticket as any)?.organization_ref, sourceInstance); } catch { return deny(404, 'not found'); }
+    // Only a manual ticket with no client of any kind: the actual recipient must be the synthetic manual one, and no
+    // linked client profile or external contact may exist. Anything else fails closed, replay included.
+    if (!telegramCanaryTicketEligible(ticket)) deny(409, 'canary_ticket_ineligible');
+    const a = await authorize({ principal: mapped[0], org, raw: Buffer.alloc(0), ticketId }, 'tickets.ai_handoff.write');
+    if (a.staff !== telegramId || !telegramCanaryTicketEligible(a.ticket)) deny(403, 'forbidden');
+    const key = derivedUuid('ainok-telegram-handoff', admission.request_id);
+    // A repeated press of THIS admission's button after the recorded result replays it (the handoff moved the version).
+    const prior = await AinokTicketOperation.findById(digest([a.principal, key])).lean();
+    if (prior && prior.state !== 'pending') return { status: prior.status || 200, json: { ...(prior.result as object), replayed: true } };
+    // The confirmation button names the ticket version and admission it was shown for: anything else is stale.
+    const version = ticketVersion(a.ticket);
+    if (versionTag !== telegramVersionTag(version, admission.request_id)) throw new WorkError('Заявка изменилась. Обновите карточку.');
+    const body = validateAction({ op: 'ai_handoff', idempotency_key: key,
+      version, goal: TELEGRAM_CANARY_GOAL, binding_id: admission.binding_id, binding_version: admission.binding_version });
+    return perform(a, body, admission.request_id);
+  }
+
   router.use((_req: any, res: any) => fail(res, 404, 'not found'));
+  router.telegramCanaryHandoff = telegramCanaryHandoff;
   return router;
+}
+
+/** Fixed, server-owned goal of the canary handoff: the button carries no free text. */
+export const TELEGRAM_CANARY_GOAL = 'Подготовь внутренний черновик по заявке. Клиенту ничего не отправлять.';
+/** Short stamp of one canary admission (its request id). */
+export function telegramAdmissionTag(requestId: string): string {
+  return createHash('sha256').update(JSON.stringify(['ainok-telegram-admission', requestId])).digest('hex').slice(0, 16);
+}
+/**
+ * Callback-safe stamp (32 hex; Telegram callback_data is limited to 64 bytes) of a ticket version under one admission:
+ * the admission stamp, then a stamp of (ticket version, admission request id).
+ */
+export function telegramVersionTag(version: string, requestId: string): string {
+  return telegramAdmissionTag(requestId)
+    + createHash('sha256').update(JSON.stringify(['ainok-telegram-version', version, requestId])).digest('hex').slice(0, 16);
+}
+/** The canary handoff runs only on a manual ticket whose actual recipient cannot be delivered to and has no client. */
+export function telegramCanaryTicketEligible(ticket: unknown): boolean {
+  const t = ticket as { messenger?: unknown; userid?: unknown; linked_client_id?: unknown; external_contact?: unknown } | null;
+  return !!t && t.messenger === MANUAL_MESSENGER && typeof t.userid === 'string' && t.userid.startsWith(MANUAL_USER_PREFIX)
+    && t.linked_client_id == null && t.external_contact == null;
 }
 
 function respond(res: any, error: unknown) {

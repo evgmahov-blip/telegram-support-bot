@@ -159,7 +159,9 @@ async function staffButtons(t: ISupportee) {
     ...(t.assigned_to ? [[t.common_visible
       ? { text: '🔒 Сделать личной', callback_data: `tc:unshare:${id}` }
       : { text: t.routing?.team_id ? 'Вернуть в очередь команды' : '🤝 Сделать общей', callback_data: `tc:share:${id}` }]] : []),
-    ...(engineerUI.engineerOffered(t) ? [[{ text: 'ИИ-инженер', callback_data: `ae:${engineerUI.engineerCanStart(t) ? 'start' : 'view'}:${id}` }]] : []),
+    // Canary with the staff gateway: the admitted ticket offers only the v2 (ticket-context) handoff, never v1.
+    ...(engineerUI.telegramHandoffOffered(t) ? [[{ text: 'ИИ-черновик v2 (пробный)', callback_data: `av:ask:${id}` }]]
+      : engineerUI.engineerOffered(t) ? [[{ text: 'ИИ-инженер', callback_data: `ae:${engineerUI.engineerCanStart(t) ? 'start' : 'view'}:${id}` }]] : []),
     ...(t.ai_engineer ? [[{ text: 'Заключение ИИ', callback_data: `ae:view:${id}` }]] : []),
     [{ text: '⬅️ Назад', callback_data: 'tm:common:0' }, STAFF_HOME],
   ]);
@@ -721,6 +723,11 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
       await ctx.answerCbQuery('ИИ-панель личной заявки недоступна в общей группе.', true); return true;
     }
     return engineerUI.handleEngineerCallback(ctx, p);
+  }
+  if (p[0] === 'av') {
+    // The canary v2 handoff acts only from the staff member's own private chat with the bot.
+    if (!isStaffPrivate(ctx)) { await ctx.answerCbQuery('Доступно только в личном чате сотрудника с ботом.', true); return true; }
+    return engineerUI.handleTelegramHandoffCallback(ctx, p);
   }
   if (p[0] === 'rs') {
     if (!staffSurface(ctx) && !isStaffPrivate(ctx)) { await ctx.answerCbQuery('Недоступно вне рабочей группы/темы.', true); return true; }
