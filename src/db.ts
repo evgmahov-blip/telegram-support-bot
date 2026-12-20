@@ -69,6 +69,8 @@ export interface ISupportee extends mongoose.Document {
   // Manual external tickets (phone/email/in-person): staff-only intake data, no client transport.
   linked_client_id?: string | null;
   client_link_audit?: Array<Record<string, unknown>>;
+  // Internal staff-only audit of ticket organization corrections (same atomic write as the binding).
+  organization_audit?: Array<Record<string, unknown>>;
   manual_source: ManualSource | null;
   external_client: string | null;
   external_contact: string | null;
@@ -147,6 +149,7 @@ export const SupporteeSchema = new mongoose.Schema<ISupportee>({
   pending_new_request: { type: Boolean, default: false },
   linked_client_id: { type: String, default: null },
   client_link_audit: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  organization_audit: { type: [mongoose.Schema.Types.Mixed], default: undefined },
   manual_source: { type: String, enum: MANUAL_SOURCES, default: null },
   external_client: { type: String, default: null },
   external_contact: { type: String, default: null },
@@ -1561,6 +1564,12 @@ export async function getTicketTimelinePage(ticketId: number, page: number, page
     { $match: { ticketId } }, { $unwind: '$client_link_audit' },
     { $project: { at: '$client_link_audit.at', kind: { $literal: 'event' }, actor: '$client_link_audit.actor',
       text: { $literal: 'ticket.client_linked' }, metadata: { client_id: '$client_link_audit.to' } } },
+  ] } });
+  if (includeNotes) pipeline.push({ $unionWith: { coll: Supportee.collection.name, pipeline: [
+    { $match: { ticketId } }, { $unwind: '$organization_audit' },
+    { $project: { at: '$organization_audit.at', kind: { $literal: 'event' }, actor: '$organization_audit.actor',
+      text: { $literal: 'ticket.organization_changed' }, metadata: { action: '$organization_audit.action',
+        from: '$organization_audit.before.name', to: '$organization_audit.after.name' } } },
   ] } });
   if (includeNotes) pipeline.push({ $unionWith: { coll: InternalNote.collection.name, pipeline: [
     { $match: { ticketId } },

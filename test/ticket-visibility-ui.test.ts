@@ -125,6 +125,8 @@ describe('staff read paths enforce visibility', () => {
     await handleCallback(dm('tc:open:7', 42));
     expect(edit).toHaveBeenCalledWith(42, 70, expect.stringContaining('Клиент Иванов'), expect.anything());
     expect(sharedSends()).toHaveLength(0);
+    // The ticket's own organization entry is a separate, unversioned cl: button (not the profile check).
+    expect(JSON.stringify(edit.mock.calls[0][3])).toContain('"callback_data":"cl:ov:7"');
   });
 
   it('rejects an unversioned DM mutation and never lets B open A\'s ticket there', async () => {
