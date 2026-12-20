@@ -90,8 +90,11 @@ async function publishCatalog() {
     entries: [{ binding_id: 'synthetic-host', binding_version: 1, display_label: 'Synthetic host', profile_id: ai.PROFILE }] },
   bridgeDependencies());
 }
-const tagOf = async (id: number) => telegramVersionTag(ticketVersion((await db.getTicketById(id, null))!),
-  String(engineerPolicy().canary?.admission?.request_id));
+const tagOf = async (id: number, window: Pick<ai.CanaryAdmission, 'request_id' | 'issued_at' | 'expires_at'> | null | undefined
+  = engineerPolicy().canary?.admission) => {
+  if (!window) throw Error('test expected an admission');
+  return telegramVersionTag(ticketVersion((await db.getTicketById(id, null))!), window);
+};
 const handoff = (tg: string, id: number, tag: string) => (engineerUI as any).__testHandoff(tg, id, tag);
 const job = async (id: number) => (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
 
@@ -140,8 +143,9 @@ describe('Telegram-authenticated canary v2 handoff', () => {
     await expect(handoff(STAFF.sam, other, await tagOf(other))).rejects.toMatchObject({ code: 'forbidden' });
     admit(id, STAFF.sam, { issued_at: Date.now() - 3_000_000, expires_at: Date.now() - 1000 });
     await expect(handoff(STAFF.sam, id, await tagOf(id))).rejects.toMatchObject({ code: 'canary_expired' });
+    const disabledTag = await tagOf(id);
     config.ai_engineer_mode = undefined; config.ai_engineer_canary_admission = undefined;
-    await expect(handoff(STAFF.sam, id, await tagOf(id))).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(handoff(STAFF.sam, id, disabledTag)).rejects.toMatchObject({ code: 'forbidden' });
     expect(await job(id)).toBeFalsy(); expect(await job(other)).toBeFalsy();
   });
 
@@ -242,6 +246,64 @@ describe('Telegram-authenticated canary v2 handoff', () => {
     expect(sent.filter((m) => !m.to.startsWith('-100'))).toEqual([]);
   });
 
+  // Synthetic: a window expired unused and was disabled (no task, no ledger, no inference). The owner later approves a
+  // renewed window for the SAME logical request (same request_id), ticket unchanged: only a fresh confirmation acts.
+  test('renewed window, same request id, unchanged ticket: old prompt never acts; fresh confirmation exactly once', async () => {
+    const id = await manualTicket(ORG_A);
+    const w1 = admit(id, STAFF.sam, { expires_at: Date.now() + 1500 });
+    await press(STAFF.sam, `av:ask:${id}`);
+    const oldGo = shownGo(id);
+    expect(oldGo).toMatch(/^av:go:\d+:[0-9a-f]{32}$/);
+    const versionBefore = ticketVersion((await db.getTicketById(id, null))!);
+    await new Promise((r) => setTimeout(r, Math.max(0, w1.expires_at - Date.now() + 50)));   // expires unused
+    expect(await press(STAFF.sam, oldGo)).toEqual([['Окно проверки завершено.', true]]);
+    config.ai_engineer_mode = undefined; config.ai_engineer_canary_admission = undefined;     // disabled
+    expect(engineerUI.telegramHandoffOffered((await db.getTicketById(id, null))!)).toBe(false);
+    expect(await job(id)).toBeFalsy();
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(0);
+
+    // Renewed window: identical admission except issued_at/expires_at; request_id reused, ticket state unchanged.
+    const now = Date.now();
+    const w2 = admit(id, STAFF.sam, { request_id: w1.request_id, issued_at: now - 1000, expires_at: now + 3_000_000 });
+    expect(w2.request_id).toBe(w1.request_id);
+    expect([w2.issued_at, w2.expires_at]).not.toEqual([w1.issued_at, w1.expires_at]);
+    expect(ticketVersion((await db.getTicketById(id, null))!)).toBe(versionBefore);
+    expect(engineerUI.telegramHandoffOffered((await db.getTicketById(id, null))!)).toBe(true);
+    // The earlier window's prompt (and its tag computed for the current ticket version) cannot initiate work.
+    expect(await press(STAFF.sam, oldGo)).toEqual([[expect.any(String), true]]);
+    await expect(handoff(STAFF.sam, id, oldGo.split(':')[3])).rejects.toThrow('Заявка изменилась');
+    await expect(handoff(STAFF.sam, id, await tagOf(id, w1))).rejects.toThrow('Заявка изменилась');
+    expect(await job(id)).toBeFalsy();
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(0);
+    expect(authorizerCalls).toEqual([]);                                                       // refused before RBAC
+
+    // Fresh confirmation in the current window: different button, same callback format and size.
+    await press(STAFF.sam, `av:ask:${id}`);
+    const go = shownGo(id);
+    expect(go).toMatch(/^av:go:\d+:[0-9a-f]{32}$/);
+    expect(go.length).toBe(oldGo.length);
+    expect(go).not.toBe(oldGo);
+    expect(go.split(':')[3].slice(0, 16)).not.toBe(oldGo.split(':')[3].slice(0, 16));
+    // Exactly one task: double press, repeated press, direct replay; the old prompt still never replays it.
+    await Promise.all([1, 2].map(() => press(STAFF.sam, go)));
+    expect(await press(STAFF.sam, go)).toEqual([[undefined, undefined]]);
+    const r = await handoff(STAFF.sam, id, go.split(':')[3]);
+    expect([r.status, r.json.replayed, r.json.ai_engineer.request_id]).toEqual([200, true, w1.request_id]);
+    expect(await press(STAFF.sam, oldGo)).toEqual([[expect.any(String), true]]);
+    await expect(handoff(STAFF.sam, id, oldGo.split(':')[3])).rejects.toThrow('Заявка изменилась');
+    const stored = await job(id);
+    expect([stored.request_id, stored.revision, stored.requested_by, stored.execution_allowed])
+      .toEqual([w1.request_id, 1, STAFF.sam, false]);
+    // Idempotency ledger stays keyed on the request id only: one record, same receipt across windows.
+    const ops = await AinokTicketOperation.find({ ticket_id: id }).lean();
+    expect(ops.map((o) => [o.principal_ref, o.op, o.state, o.receipt_key])).toEqual([['ainok2:sam', 'ai_handoff', 'done', w1.request_id]]);
+    const t = (await db.Supportee.findOne({ ticketId: id }).lean()) as any;
+    expect([t.assigned_to, t.organization_ref, t.linked_client_id ?? null, t.external_contact ?? null])
+      .toEqual([null, orgRef(ORG_A), null, null]);
+    expect(engineerUI.telegramHandoffOffered(t)).toBe(false);
+    expect(sent.filter((m) => !m.to.startsWith('-100'))).toEqual([]);
+  });
+
   test('linked client / external contact / deliverable recipient: the gateway fails closed before RBAC, even after the button', async () => {
     const linked = await manualTicket(ORG_A); admit(linked, STAFF.sam);
     await press(STAFF.sam, `av:ask:${linked}`);
@@ -291,8 +353,17 @@ describe('Telegram-authenticated canary v2 handoff', () => {
   test('revision 2: explicit new admission + new confirmation on the same synthetic ticket; exactly one new task', async () => {
     const { id, a1, oldGo, first } = await staleFirstV2();
     const opsBefore = await AinokTicketOperation.countDocuments({ ticket_id: id });
-    const a2 = admit(id, STAFF.sam, { ticket_epoch: 1, revision: 2 });
+    const unused = admit(id, STAFF.sam, { ticket_epoch: 1, revision: 2 });
+    await press(STAFF.sam, `av:ask:${id}`);
+    const unusedGo = shownGo(id);
+    expect(unusedGo).toMatch(/^av:go:\d+:[0-9a-f]{32}$/);
+    // Keep ticket and logical request stable. A change of expiry alone needs a fresh confirmation.
+    const a2 = admit(id, STAFF.sam, { ...unused, expires_at: unused.expires_at - 1000 });
     expect(a2.request_id).not.toBe(a1.request_id);
+    expect(a2.request_id).toBe(unused.request_id);
+    expect(await press(STAFF.sam, unusedGo)).toEqual([[expect.any(String), true]]);
+    expect((await job(id)).request_id).toBe(a1.request_id);
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(opsBefore);
     // The first admission's button never starts revision 2 (admission stamp), even now.
     expect(await press(STAFF.sam, oldGo)).toEqual([[expect.any(String), true]]);
     expect((await job(id)).request_id).toBe(a1.request_id);

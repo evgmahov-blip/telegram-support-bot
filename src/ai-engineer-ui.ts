@@ -196,7 +196,8 @@ function v2CanaryOwns(ticketId: number): boolean {
 /**
  * av:ask:<id> shows the fixed request for confirmation; av:go:<id>:<tag> sends it. Only in the staff member's own
  * private chat with the bot, as the Telegram-verified sender of THIS update. Authority is decided only by the gateway;
- * the panel and the button grant nothing by themselves. The tag binds the ticket version AND the current admission.
+ * the panel and the button grant nothing by themselves. The tag binds the ticket version AND the current admission window
+ * (request id, issued_at, expires_at).
  */
 export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): Promise<boolean> {
   const id = Number(p[2]);
@@ -209,7 +210,7 @@ export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): 
       ai.requireEngineer(ticket && admission && telegramHandoffOffered(ticket) && admission.requested_by === who, 'canary_not_admitted');
       await panel(ctx, `<b>ИИ-черновик (v2, пробный режим)</b> · №${id}\n${admission.revision === 2 ? 'Редакция 2. Подтверждение разрешает один новый вызов модели.\n' : ''}ИИ получит только статус заявки и последнее сообщение клиента `
         + '(без секретов). Результат — внутренний черновик; клиенту ничего не отправляется, ответственный не меняется.',
-        [[{ text: 'Подтвердить', callback_data: `av:go:${id}:${telegramVersionTag(ticketVersion(ticket!), admission!.request_id)}` }], back(id)]);
+        [[{ text: 'Подтвердить', callback_data: `av:go:${id}:${telegramVersionTag(ticketVersion(ticket!), admission!)}` }], back(id)]);
     } else if (p[1] === 'go' && p.length === 4 && /^[0-9a-f]{32}$/.test(p[3])) {
       const r = await telegramHandoff!(who, id, p[3]);
       const e = r.json.ai_engineer as { state?: string } | undefined;

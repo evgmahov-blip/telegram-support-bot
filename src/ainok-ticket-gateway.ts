@@ -428,10 +428,10 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     if (!admission || admission.ticket_id !== ticketId || admission.requested_by !== telegramId) deny(403, 'forbidden');
     const mapped = [...principals].filter(([, tg]) => tg === telegramId).map(([p]) => p);
     if (mapped.length !== 1) deny(403, 'forbidden');                  // unmapped or ambiguous: no delegation
-    // The button is bound to THIS admission before anything else, replay included: a button shown under an earlier
-    // admission of the same ticket (same ticket state) never starts the request of a newer one.
+    // The button is bound to THIS admission window before anything else, replay included: a button shown under an
+    // earlier admission or an earlier window of the same request id (same ticket state) never starts or replays a newer one.
     if (typeof versionTag !== 'string' || !/^[0-9a-f]{32}$/.test(versionTag)
-      || versionTag.slice(0, 16) !== telegramAdmissionTag(admission.request_id)) {
+      || versionTag.slice(0, 16) !== telegramAdmissionTag(admission)) {
       throw new WorkError('Заявка изменилась. Обновите карточку.');
     }
     const ticket = await db.getTicketById(ticketId, null);
@@ -459,7 +459,7 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     }
     // The confirmation button names the ticket version and admission it was shown for: anything else is stale.
     const version = ticketVersion(a.ticket);
-    if (versionTag !== telegramVersionTag(version, admission.request_id)) throw new WorkError('Заявка изменилась. Обновите карточку.');
+    if (versionTag !== telegramVersionTag(version, admission)) throw new WorkError('Заявка изменилась. Обновите карточку.');
     const body = validateAction({ op: 'ai_handoff', idempotency_key: key,
       version, goal: TELEGRAM_CANARY_GOAL, binding_id: admission.binding_id, binding_version: admission.binding_version });
     return perform(a, body, admission.request_id);
@@ -472,17 +472,23 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
 
 /** Fixed, server-owned goal of the canary handoff: the button carries no free text. */
 export const TELEGRAM_CANARY_GOAL = 'Подготовь внутренний черновик по заявке. Клиенту ничего не отправлять.';
-/** Short stamp of one canary admission (its request id). */
-export function telegramAdmissionTag(requestId: string): string {
-  return createHash('sha256').update(JSON.stringify(['ainok-telegram-admission', requestId])).digest('hex').slice(0, 16);
+/** The admission window a confirmation is bound to: request id AND its exact issued/expiry instants. */
+export type TelegramAdmissionWindow = Pick<ai.CanaryAdmission, 'request_id' | 'issued_at' | 'expires_at'>;
+/**
+ * Short stamp of one canary admission WINDOW. A renewed window for the same logical request reuses its request id,
+ * so the stamp also covers issued_at/expires_at: a prompt shown in an earlier window never confirms a later one.
+ */
+export function telegramAdmissionTag(window: TelegramAdmissionWindow): string {
+  return createHash('sha256').update(JSON.stringify(['ainok-telegram-admission', window.request_id,
+    window.issued_at, window.expires_at])).digest('hex').slice(0, 16);
 }
 /**
- * Callback-safe stamp (32 hex; Telegram callback_data is limited to 64 bytes) of a ticket version under one admission:
- * the admission stamp, then a stamp of (ticket version, admission request id).
+ * Callback-safe stamp (32 hex; Telegram callback_data is limited to 64 bytes) of a ticket version under one admission
+ * window: the window stamp, then a stamp of (ticket version, request id, issued_at, expires_at).
  */
-export function telegramVersionTag(version: string, requestId: string): string {
-  return telegramAdmissionTag(requestId)
-    + createHash('sha256').update(JSON.stringify(['ainok-telegram-version', version, requestId])).digest('hex').slice(0, 16);
+export function telegramVersionTag(version: string, window: TelegramAdmissionWindow): string {
+  return telegramAdmissionTag(window) + createHash('sha256').update(JSON.stringify(['ainok-telegram-version', version,
+    window.request_id, window.issued_at, window.expires_at])).digest('hex').slice(0, 16);
 }
 /** The canary handoff runs only on a manual ticket whose actual recipient cannot be delivered to and has no client. */
 export function telegramCanaryTicketEligible(ticket: unknown): boolean {
