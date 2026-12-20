@@ -217,7 +217,7 @@ export async function cardText(ticket: ISupportee, viewerId?: string, publicCard
     `Клиент: ${e(client)}`,
     `Связь с профилем: ${e(ticket.linked_client_id || 'без клиента')} (не адрес доставки)`,
     ticket.declared_organization ? `Организация (со слов клиента): ${e(ticket.declared_organization)}` : '',
-    ticket.routing?.team_id ? 'Команда: ' + e(serviceTeams().find(t => t.id === ticket.routing?.team_id)?.name ?? ticket.routing.team_id) : '',
+    ticket.routing?.team_id ? 'Обслуживающая команда: ' + e(serviceTeams().find(t => t.id === ticket.routing?.team_id)?.name ?? ticket.routing.team_id) : '',
     ticket.organization_ref && ticket.organization_binding_version ? 'Привязка организации: подтверждена человеком' : 'Привязка организации: не подтверждена',
     manual && ticket.external_contact ? `Контакт: ${e(ticket.external_contact)}` : '',
     ticket.assigned_to && ticket.common_visible ? 'Видимость: общая' : '',

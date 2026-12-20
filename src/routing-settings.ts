@@ -88,7 +88,7 @@ export async function saveRoutingSetting(actor: string, etag: string, field: Set
     }
     const result = await readRoutingSettings(actor, file);
     // Runtime projection updates only after durable persistence; existing offers keep their own snapshot.
-    cache.config.routing = { acceptance_minutes: result.acceptance_minutes, reminder_before_minutes: result.reminder_before_minutes };
+    cache.config.routing = { ...cache.config.routing, acceptance_minutes: result.acceptance_minutes, reminder_before_minutes: result.reminder_before_minutes };
     if (result.schedule) cache.config.web_chat = { ...cache.config.web_chat, business_hours: result.schedule };
     await flushRoutingSettingsAudit(file).catch(err => log.error('Routing settings audit remains pending:', err));
     return result;

@@ -1192,6 +1192,8 @@ export async function cancelManualDraft(token: string, actorId: string, version?
 export async function createManualTicket(requestKey: string, input: {
   source: ManualSource; client: string; contact: string | null; description: string; createdBy: string; linkedClientId?: string | null;
   initialOwner?: string; digest?: string;
+  /** Only for an unowned ticket (default service team); an owner chosen by a person stays the manual route. */
+  routing?: import('./routing-contract').TicketRouting | null;
 }): Promise<{ ticket: ISupportee; created: boolean }> {
   let ticket = await Supportee.findOne({ manual_request_key: requestKey }) as ISupportee | null;
   let created = false;
@@ -1201,7 +1203,8 @@ export async function createManualTicket(requestKey: string, input: {
     try {
       ticket = await Supportee.create({
         ticketId, userid: `${MANUAL_USER_PREFIX}${randomUUID()}`, messenger: Messenger.MANUAL, status: 'open',
-        ...(input.initialOwner ? { assigned_to: input.initialOwner, common_visible: false } : {}),
+        ...(input.initialOwner ? { assigned_to: input.initialOwner, common_visible: false }
+          : input.routing ? { routing: input.routing, common_visible: false } : {}),
         ...(input.digest ? { intake_digest: input.digest } : {}),
         linked_client_id: input.linkedClientId ?? null,
         client_link_audit: input.linkedClientId ? [{ actor: input.createdBy, at: new Date(), from: null, to: input.linkedClientId }] : [],

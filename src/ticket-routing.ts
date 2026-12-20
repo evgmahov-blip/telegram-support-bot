@@ -1,6 +1,7 @@
 import { memberTeams, organizationTeam, serviceTeams } from './service-teams';
 import { randomUUID } from 'crypto';
 import cache from './cache';
+import * as log from './logger';
 import * as db from './db';
 import * as team from './team';
 import * as middleware from './middleware';
@@ -36,6 +37,25 @@ function teamQueueRouting(queue: import('./service-teams').ServiceTeam, messenge
   return routing;
 }
 
+/**
+ * Opt-in fallback queue `routing.default_service_team_id` for a NEW ticket without a verified route.
+ * Only `routing.team_id` is set: no organization_ref, no OrgRef/ACL. Never throws: an unknown team,
+ * a team without active engineers or an unsupported transport leaves the ticket in the common queue.
+ */
+export function defaultServiceTeamRouting(messenger: string, now = new Date()): TicketRouting | null {
+  const id = cache.config.routing?.default_service_team_id;
+  if (!id) return null;
+  try {
+    if (!supportsTeamRouting(messenger)) return null;
+    const queue = serviceTeams().find(t => t.id === id);
+    if (!queue) throw new Error('default_service_team_unknown');
+    return teamQueueRouting(queue, messenger, 'default_service_team', now);
+  } catch (error) {
+    log.error('Default service team unavailable, ticket stays in the common queue:', (error as Error).message);
+    return null;
+  }
+}
+
 function audit(r: TicketRouting, type: string, actor: string | null, reason: string, from: string | null, to: string | null, now: Date): TicketRouting {
   const event: RoutingAudit = { event_id: randomUUID(), type, at: now, actor, reason, from, to, version: r.version };
   return { ...r, audit: [...r.audit, event], audit_pending: true };
@@ -43,7 +63,8 @@ function audit(r: TicketRouting, type: string, actor: string | null, reason: str
 /** Declarations never select an organization. Exact canonical owner lookup only. */
 export async function planNewTicketRouting(userid: string, messenger: string, declared: string | null | undefined, now = new Date()):
 Promise<import('./routing-contract').RoutingPlan> {
-  const common = (reason: string) => ({ routing: commonRouting(reason, now) });
+  // No verified route: the optional default service team, otherwise the common queue as before.
+  const common = (reason: string) => ({ routing: defaultServiceTeamRouting(messenger, now) ?? commonRouting(reason, now) });
   let profile: db.IClientProfile | null;
   try { profile = await db.getClientProfile(userid, messenger); } catch (error) {
     if (serviceTeams().length) throw error;
