@@ -196,7 +196,7 @@ const lanes={new:'Нужно сделать',work:'В работе',wait:'Ждё
 const priorities={low:'Низкий',normal:'Обычный',high:'Высокий',urgent:'Срочно'};
 const labels={'ticket.created':'Создана','ticket.taken':'Взята в работу','ticket.closed':'Закрыта','ticket.transferred':'Передана',
   'ticket.resolution_saved':'Решение сохранено','ticket.waiting':'Ожидание клиента','ticket.resumed':'Работа продолжена',
-  'ticket.reopened':'Открыта повторно','ticket.client_linked':'Привязан клиент','ticket.organization_changed':'Изменена организация','ticket.assigned':'Назначен инженер'};
+  'ticket.reopened':'Открыта повторно','ticket.client_linked':'Привязан клиент','ticket.client_changed':'Заменён клиент','ticket.client_unlinked':'Отвязан клиент','ticket.organization_changed':'Изменена организация','ticket.assigned':'Назначен инженер'};
 let actor='',tickets=[],clientId='',page=0,busy=false,loading=false,drag=null,notice,modalId=0;
 let createKey=crypto.randomUUID(),lastAction='',actionKey='',generation=0;
 function el(tag,text,cls){

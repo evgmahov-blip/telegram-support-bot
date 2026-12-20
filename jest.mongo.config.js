@@ -6,6 +6,7 @@
 // the gateway suite plus the native AINOK2 run_local_conclusion suite, which needs the AINOK checkout.
 const GATEWAY = '<rootDir>/test/mongo/ainok-ticket-gateway.mongo.test.ts';
 const TICKET_ORGANIZATION = '<rootDir>/test/mongo/ticket-organization.mongo.test.ts';
+const TICKET_CLIENT_LINK = '<rootDir>/test/mongo/ticket-client-link.mongo.test.ts';
 const NATIVE_CONCLUSION = '<rootDir>/test/mongo/ainok-local-conclusion.mongo.test.ts';
 const paired = Boolean(process.env.AINOK_COPY && process.env.AINOK_CONCLUSION_COPY);
 // A required paired run (AINOK_E2E_REQUIRED=1) must not silently drop the native suite: fail at config load.
@@ -26,7 +27,7 @@ module.exports = {
     preset: 'ts-jest',
     testEnvironment: 'node',
     transformIgnorePatterns: ['/node_modules/'],
-    testMatch: paired ? [GATEWAY, TICKET_ORGANIZATION, NATIVE_CONCLUSION] : [GATEWAY, TICKET_ORGANIZATION],
+    testMatch: paired ? [GATEWAY, TICKET_ORGANIZATION, TICKET_CLIENT_LINK, NATIVE_CONCLUSION] : [GATEWAY, TICKET_ORGANIZATION, TICKET_CLIENT_LINK],
     setupFiles: ['<rootDir>/jest.setup.js'],
     globalSetup: '<rootDir>/test/mongo/global-setup.js',
     globalTeardown: '<rootDir>/test/mongo/global-teardown.js',

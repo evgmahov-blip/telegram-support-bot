@@ -40,6 +40,8 @@ const statusName: Record<string, string> = { open: 'Открыт', waiting_user:
 const priorityName: Record<string, string> = { low: 'Низкий', normal: 'Обычный', high: 'Высокий', urgent: 'Срочный' };
 const eventName: Record<string, string> = {
   'ticket.client_linked': 'Установлена связь заявки с профилем клиента',
+  'ticket.client_changed': 'Изменена связь заявки с профилем клиента',
+  'ticket.client_unlinked': 'Снята связь заявки с профилем клиента',
   'ticket.organization_changed': 'Изменена организация заявки',
   'ticket.closed': 'Заявка закрыта', 'ticket.reopened': 'Заявка открыта снова',
   'ticket.taken': 'Заявка взята в работу', 'ticket.assigned': 'Назначен инженер',
@@ -66,6 +68,9 @@ function eventLabel(type: string, metadata?: Record<string, any>): string {
     return (metadata?.action === 'reverted' ? 'Изменение организации отменено: ' : 'Организация заявки: ') + name(metadata?.from) + ' → ' + name(metadata?.to);
   }
   if (type === 'ticket.client_linked') return 'Связь с профилем клиента: ' + String(metadata?.client_id || '—');
+  if (type === 'ticket.client_changed' || type === 'ticket.client_unlinked') {
+    return 'Связь с профилем клиента: ' + String(metadata?.from || '—') + ' → ' + String(metadata?.to || 'без клиента');
+  }
   const version = Number(metadata?.resolution_version ?? metadata?.version);
   const suffix = Number.isSafeInteger(version) && version > 0 ? ` (решение, версия ${version})` : '';
   if (type === 'ticket.closed') return `Заявка закрыта${suffix}`;
@@ -133,7 +138,7 @@ async function staffButtons(t: ISupportee) {
   if (t.status === 'closed') {
     const saved = typeof db.getTicketResolution === 'function' && await db.getTicketResolution(id);
     return kb([
-    ...(!t.linked_client_id ? [[{ text: 'Привязать клиента', callback_data: `cl:list:${id}:0` }]] : []),
+    [t.linked_client_id ? { text: '👤 Клиент заявки', callback_data: `cl:cv:${id}` } : { text: 'Привязать клиента', callback_data: `cl:list:${id}:0` }],
     [{ text: 'Проверка организации профиля', callback_data: `cl:org:${id}` }],
     [{ text: '🏢 Организация заявки', callback_data: `cl:ov:${id}` }],
     [{ text: '📜 История', callback_data: `tc:h:${id}:0` }, { text: '🔓 Вернуть в работу', callback_data: `tc:reopen:${id}` }],
@@ -147,7 +152,7 @@ async function staffButtons(t: ISupportee) {
     [...(!t.assigned_to ? [{ text: '🙋 Взять', callback_data: `tc:take:${id}` }] : []), { text: isManualTicket(t) ? '📝 Записать ответ' : '✉️ Написать клиенту', callback_data: `tc:reply:${id}` }],
     [{ text: t.status === 'waiting_user' ? '▶️ Продолжить работу' : '⏳ Ждём клиента', callback_data: `tc:${t.status === 'waiting_user' ? 'resume' : 'wait'}:${id}` }, { text: '👤 Передать', callback_data: `tc:transfer:${id}` }],
     [{ text: '📜 История', callback_data: `tc:h:${id}:0` }, { text: '📝 Заметка', callback_data: `tc:note:${id}` }],
-    ...(!t.linked_client_id ? [[{ text: 'Привязать клиента', callback_data: `cl:list:${id}:0` }]] : []),
+    [t.linked_client_id ? { text: '👤 Клиент заявки', callback_data: `cl:cv:${id}` } : { text: 'Привязать клиента', callback_data: `cl:list:${id}:0` }],
     [{ text: 'Проверка организации профиля', callback_data: `cl:org:${id}` }],
     [{ text: '🏢 Организация заявки', callback_data: `cl:ov:${id}` }],
     [{ text: '🔒 Закрыть', callback_data: `tc:closeask:${id}` }],

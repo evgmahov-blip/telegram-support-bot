@@ -1563,7 +1563,12 @@ export async function getTicketTimelinePage(ticketId: number, page: number, page
   if (includeNotes) pipeline.push({ $unionWith: { coll: Supportee.collection.name, pipeline: [
     { $match: { ticketId } }, { $unwind: '$client_link_audit' },
     { $project: { at: '$client_link_audit.at', kind: { $literal: 'event' }, actor: '$client_link_audit.actor',
-      text: { $literal: 'ticket.client_linked' }, metadata: { client_id: '$client_link_audit.to' } } },
+      // Prior/new reference per event; legacy rows (no from) stay «linked».
+      text: { $switch: { branches: [
+        { case: { $not: [{ $ifNull: ['$client_link_audit.from', false] }] }, then: 'ticket.client_linked' },
+        { case: { $not: [{ $ifNull: ['$client_link_audit.to', false] }] }, then: 'ticket.client_unlinked' },
+      ], default: 'ticket.client_changed' } },
+      metadata: { client_id: '$client_link_audit.to', from: '$client_link_audit.from', to: '$client_link_audit.to' } } },
   ] } });
   if (includeNotes) pipeline.push({ $unionWith: { coll: Supportee.collection.name, pipeline: [
     { $match: { ticketId } }, { $unwind: '$organization_audit' },
