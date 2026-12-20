@@ -152,6 +152,26 @@ export function canaryMatches(policy: EngineerPolicy, job: CanaryIdentity): bool
     && job.binding?.binding_id === a.binding_id && job.binding.binding_version === a.binding_version
     && job.binding.profile_id === a.profile_id;
 }
+/**
+ * Canary v2 successor rule (pure, no clock reads). An owner admission of revision 2 may follow ONLY one ticket-context
+ * (v2) revision 1 that went stale on authority_changed, has expired, and left nothing behind: no pending projection,
+ * no continuation, no lease, no receipt, no checks, no conclusion, exactly one consumed summarizer attempt. The new
+ * request id must differ from the spent one; same scope/ticket/actor. Revision 1 admissions keep needing no task;
+ * any other revision is never admissible. The spent revision 1 is never reopened or replayed.
+ */
+export function canaryRevisionTwoAllowed(previous: EngineerTask | null | undefined,
+  admission: Pick<CanaryAdmission, 'revision' | 'request_id' | 'requested_by' | 'ticket_id' | 'deployment_scope'>, now: number): boolean {
+  if (admission.revision === 1) return !previous;
+  if (admission.revision !== 2 || !previous || !Number.isFinite(now)) return false;
+  return previous.revision === 1 && previous.request_id !== admission.request_id
+    && previous.ticket_id === admission.ticket_id && previous.scope === admission.deployment_scope
+    && previous.requested_by === admission.requested_by
+    && previous.state === 'stale' && previous.failure_code === 'authority_changed' && previous.expires_at <= now
+    && !!previous.ticket_context && !previous.projection_pending && !previous.continuation
+    && !previous.collector && !previous.summarizer && previous.collector_receipt == null
+    && previous.summarizer_receipt == null && previous.checks == null && previous.conclusion == null
+    && previous.attempts === 1 && previous.execution_allowed === false;
+}
 export interface TicketAuthority {
   ticketId: number; status: string; assigned_to: string | null; ai_epoch?: number;
   ai_banned?: boolean;

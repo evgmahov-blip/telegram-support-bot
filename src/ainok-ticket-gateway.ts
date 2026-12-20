@@ -11,7 +11,7 @@ import { boardRequest, colleagues, ticketVersion } from './board-api';
 import { WorkError, finishWork } from './engineer-work';
 import { staffRef } from './board-access';
 import { staffDisplayName } from './staff-names';
-import { EngineerStore, captureTicketContext } from './ai-engineer-store';
+import { EngineerStore, captureTicketContext, engineerRequestArchived } from './ai-engineer-store';
 import { engineerPolicy } from './ai-engineer-bridge';
 import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { refreshStaffCard } from './ticket-ui';
@@ -446,6 +446,17 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     // A repeated press of THIS admission's button after the recorded result replays it (the handoff moved the version).
     const prior = await AinokTicketOperation.findById(digest([a.principal, key])).lean();
     if (prior && prior.state !== 'pending') return { status: prior.status || 200, json: { ...(prior.result as object), replayed: true } };
+    // Revision 2 (explicit new owner admission after an expired stale first v2): only the exact successor shape, same
+    // OrgRef, never a request id that any ledger record or archived revision already spent. Revision 1 is unchanged.
+    // This admission's own request already on the ticket goes to perform(): ledger/receipt replay, never a new effect.
+    if (admission.revision !== 1 && (a.ticket as any).ai_engineer?.request_id !== admission.request_id) {
+      // The old task snapshot is distinct from ticket.organization_ref parsed above.
+      const previousOrg = (a.ticket as any).ai_engineer?.org_ref;
+      if (!telegramCanaryRevisionEligible(a.ticket, admission, Date.now())
+        || !previousOrg || digest(previousOrg) !== digest(org)) deny(409, 'canary_revision_ineligible');
+      if (await AinokTicketOperation.exists({ receipt_key: admission.request_id, _id: { $ne: digest([a.principal, key]) } })
+        || await engineerRequestArchived(engineerPolicy().scope, admission.request_id)) deny(409, 'canary_request_spent');
+    }
     // The confirmation button names the ticket version and admission it was shown for: anything else is stale.
     const version = ticketVersion(a.ticket);
     if (versionTag !== telegramVersionTag(version, admission.request_id)) throw new WorkError('Заявка изменилась. Обновите карточку.');
@@ -478,6 +489,17 @@ export function telegramCanaryTicketEligible(ticket: unknown): boolean {
   const t = ticket as { messenger?: unknown; userid?: unknown; linked_client_id?: unknown; external_contact?: unknown } | null;
   return !!t && t.messenger === MANUAL_MESSENGER && typeof t.userid === 'string' && t.userid.startsWith(MANUAL_USER_PREFIX)
     && t.linked_client_id == null && t.external_contact == null;
+}
+/**
+ * Whether the ticket's AI state admits this canary admission's revision: revision 1 needs no task at all; revision 2
+ * needs exactly the successor shape of ai.canaryRevisionTwoAllowed and no AI note draft on the ticket. Pure; the
+ * gateway additionally checks OrgRef and spent request ids, the store re-checks the job rule under CAS.
+ */
+export function telegramCanaryRevisionEligible(ticket: unknown,
+  admission: Pick<ai.CanaryAdmission, 'revision' | 'request_id' | 'requested_by' | 'ticket_id' | 'deployment_scope'>, now: number): boolean {
+  const t = ticket as { ticketId?: unknown; ai_engineer?: ai.EngineerTask | null; ai_engineer_draft?: unknown } | null;
+  return !!t && t.ticketId === admission.ticket_id && t.ai_engineer_draft == null
+    && ai.canaryRevisionTwoAllowed(t.ai_engineer ?? null, admission, now);
 }
 
 function respond(res: any, error: unknown) {

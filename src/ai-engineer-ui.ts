@@ -11,7 +11,7 @@ import { engineerReady } from './ai-engineer-readiness';
 import { isCommonTicket } from './ticket-visibility';
 import { refreshStaffCard, isStaffPrivate } from './ticket-ui';
 import { ticketVersion } from './board-api';
-import { telegramVersionTag } from './ainok-ticket-gateway';
+import { telegramVersionTag, telegramCanaryRevisionEligible } from './ainok-ticket-gateway';
 
 export interface EngineerDraft {
   token: string; version: number; compose_version: number; mode: 'new' | 'rework';
@@ -179,12 +179,15 @@ type TelegramHandoff = (telegramId: string, ticketId: number, versionTag: string
   => Promise<{ status: number; json: Record<string, unknown> }>;
 let telegramHandoff: TelegramHandoff | null = null;
 export function setTelegramHandoff(fn: TelegramHandoff | null): void { telegramHandoff = fn; }
-/** Only with the staff gateway mounted, in a valid canary window, on the admitted ticket, before any AI task. */
+/**
+ * Only with the staff gateway mounted, in a valid canary window, on the admitted ticket: before any AI task (revision 1),
+ * or for an explicit revision-2 admission exactly after one expired stale v2 revision 1 (telegramCanaryRevisionEligible).
+ */
 export function telegramHandoffOffered(ticket: db.ISupportee): boolean {
-  const policy = engineerPolicy();
-  if (!telegramHandoff || !policy.canary || policy.canary.error || policy.canary.admission?.ticket_id !== ticket.ticketId
-    || ticket.ai_engineer) return false;
-  try { return !!ai.canaryWindow(policy, Date.now()); } catch { return false; }
+  const policy = engineerPolicy(), admission = policy.canary?.admission;
+  if (!telegramHandoff || !policy.canary || policy.canary.error || !admission || admission.ticket_id !== ticket.ticketId) return false;
+  try { ai.canaryWindow(policy, Date.now()); } catch { return false; }
+  return telegramCanaryRevisionEligible(ticket, admission, Date.now());
 }
 /** With the staff gateway mounted, the canary-admitted ticket belongs to the v2 handoff: no v1 start/rework/submit. */
 function v2CanaryOwns(ticketId: number): boolean {
@@ -204,7 +207,7 @@ export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): 
     if (p[1] === 'ask' && p.length === 3) {
       const ticket = await db.getTicketById(id, null), admission = engineerPolicy().canary?.admission;
       ai.requireEngineer(ticket && admission && telegramHandoffOffered(ticket) && admission.requested_by === who, 'canary_not_admitted');
-      await panel(ctx, `<b>ИИ-черновик (v2, пробный режим)</b> · №${id}\nИИ получит только статус заявки и последнее сообщение клиента `
+      await panel(ctx, `<b>ИИ-черновик (v2, пробный режим)</b> · №${id}\n${admission.revision === 2 ? 'Редакция 2. Подтверждение разрешает один новый вызов модели.\n' : ''}ИИ получит только статус заявки и последнее сообщение клиента `
         + '(без секретов). Результат — внутренний черновик; клиенту ничего не отправляется, ответственный не меняется.',
         [[{ text: 'Подтвердить', callback_data: `av:go:${id}:${telegramVersionTag(ticketVersion(ticket!), admission!.request_id)}` }], back(id)]);
     } else if (p[1] === 'go' && p.length === 4 && /^[0-9a-f]{32}$/.test(p[3])) {

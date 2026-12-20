@@ -38,7 +38,7 @@ import * as team from '../../src/team';
 import * as ai from '../../src/ai-engineer';
 import { mountOrganizationRuntime } from '../../src/organization-runtime';
 import { executeBridge, bridgeDependencies, engineerPolicy } from '../../src/ai-engineer-bridge';
-import { initializeEngineerIndexes } from '../../src/ai-engineer-store';
+import { initializeEngineerIndexes, EngineerStore, readEngineerRevision } from '../../src/ai-engineer-store';
 import { AinokTicketOperation, telegramVersionTag } from '../../src/ainok-ticket-gateway';
 import { ticketVersion } from '../../src/board-api';
 import * as engineerUI from '../../src/ai-engineer-ui';
@@ -264,5 +264,93 @@ describe('Telegram-authenticated canary v2 handoff', () => {
     expect(await job(linked)).toBeFalsy();
     expect(await AinokTicketOperation.countDocuments({ ticket_id: linked })).toBe(0);
     expect(sent).toEqual([]);
+  });
+
+  // Synthetic: first v2 admitted, then canary disabled (authority_changed -> stale), expired. The owner then makes a
+  // NEW explicit revision-2 admission with a distinct request id and confirms again. Revision 1 stays spent.
+  async function staleFirstV2() {
+    const id = await manualTicket(ORG_A);
+    const a1 = admit(id, STAFF.sam, { expires_at: Date.now() + 1500 });
+    await press(STAFF.sam, `av:ask:${id}`);
+    const oldGo = shownGo(id);
+    expect(await press(STAFF.sam, oldGo)).toEqual([[undefined, undefined]]);
+    await new EngineerStore(engineerPolicy).claimSummarizer(id, a1.request_id, randomUUID(), 'a'.repeat(64));
+    await db.Supportee.updateOne({ ticketId: id }, { $inc: { ai_epoch: 1 } });
+    config.ai_engineer_mode = undefined; config.ai_engineer_canary_admission = undefined;   // canary disabled
+    const store = new EngineerStore(engineerPolicy);
+    await store.repair(id); await store.repair(id);                                           // stale, drained, archived
+    const expires = (await job(id)).expires_at;
+    await new Promise((r) => setTimeout(r, Math.max(0, expires - Date.now() + 50)));
+    const first = await job(id);
+    expect([first.revision, first.state, first.failure_code, first.request_id, first.projection_pending, first.continuation])
+      .toEqual([1, 'stale', 'authority_changed', a1.request_id, null, null]);
+    expect(first.expires_at).toBeLessThan(Date.now());
+    return { id, a1, oldGo, first };
+  }
+
+  test('revision 2: explicit new admission + new confirmation on the same synthetic ticket; exactly one new task', async () => {
+    const { id, a1, oldGo, first } = await staleFirstV2();
+    const opsBefore = await AinokTicketOperation.countDocuments({ ticket_id: id });
+    const a2 = admit(id, STAFF.sam, { ticket_epoch: 1, revision: 2 });
+    expect(a2.request_id).not.toBe(a1.request_id);
+    // The first admission's button never starts revision 2 (admission stamp), even now.
+    expect(await press(STAFF.sam, oldGo)).toEqual([[expect.any(String), true]]);
+    expect((await job(id)).request_id).toBe(a1.request_id);
+    // Another mapped user cannot act on the owner's admission.
+    await expect(handoff(STAFF.alice, id, await tagOf(id))).rejects.toMatchObject({ code: 'forbidden' });
+    expect(engineerUI.telegramHandoffOffered((await db.getTicketById(id, null))!)).toBe(true);
+    await press(STAFF.sam, `av:ask:${id}`);
+    const go = shownGo(id);
+    // Double press + replay: one revision-2 task, same task id, revision 1 archived unchanged.
+    await Promise.all([1, 2].map(() => press(STAFF.sam, go)));
+    const r = await handoff(STAFF.sam, id, go.split(':')[3]);
+    expect([r.status, r.json.replayed]).toEqual([200, true]);
+    const second = await job(id);
+    expect([second.revision, second.request_id, second.task_id, second.requested_by, !!second.ticket_context, second.execution_allowed])
+      .toEqual([2, a2.request_id, first.task_id, STAFF.sam, true, false]);
+    const archived = await readEngineerRevision(SCOPE, id, first.task_id, 1);
+    expect([archived!.request_id, archived!.state, archived!.failure_code]).toEqual([a1.request_id, 'stale', 'authority_changed']);
+    const ops = await AinokTicketOperation.find({ ticket_id: id, receipt_key: a2.request_id }).lean();
+    expect(ops.map((o) => [o.principal_ref, o.op, o.state])).toEqual([['ainok2:sam', 'ai_handoff', 'done']]);
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(opsBefore + 1);
+    // No further revision: the card no longer offers it; a revision-3 admission is refused by the gateway.
+    expect(engineerUI.telegramHandoffOffered((await db.getTicketById(id, null))!)).toBe(false);
+    admit(id, STAFF.sam, { ticket_epoch: 1, revision: 3 });
+    await expect(handoff(STAFF.sam, id, await tagOf(id))).rejects.toMatchObject({ code: 'canary_revision_ineligible' });
+    expect((await job(id)).request_id).toBe(a2.request_id);
+    const t = (await db.Supportee.findOne({ ticketId: id }).lean()) as any;
+    expect([t.assigned_to, t.linked_client_id ?? null, t.external_contact ?? null]).toEqual([null, null, null]);
+    expect(sent.filter((m) => !m.to.startsWith('-100'))).toEqual([]);
+  });
+
+  test('revision 2 fails closed: reused request id, draft, linked client, v1 start; nothing new is created', async () => {
+    const { id, a1, first } = await staleFirstV2();
+    const opsBefore = await AinokTicketOperation.countDocuments({ ticket_id: id });
+    // Reusing the spent first request id as "revision 2": at most a replay of the recorded first result, never a task.
+    admit(id, STAFF.sam, { ticket_epoch: 1, revision: 2, request_id: a1.request_id });
+    expect(engineerUI.telegramHandoffOffered((await db.getTicketById(id, null))!)).toBe(false);
+    await handoff(STAFF.sam, id, await tagOf(id)).catch(() => null);
+    expect(await job(id)).toEqual(first);
+    // An AI note draft on the ticket: not offered, refused by the gateway.
+    admit(id, STAFF.sam, { ticket_epoch: 1, revision: 2 });
+    await db.Supportee.updateOne({ ticketId: id }, { $set: { ai_engineer_draft: { token: 'synthetic', step: 'goal' } } });
+    expect(engineerUI.telegramHandoffOffered((await db.getTicketById(id, null))!)).toBe(false);
+    await expect(handoff(STAFF.sam, id, await tagOf(id))).rejects.toMatchObject({ code: 'canary_revision_ineligible' });
+    await db.Supportee.updateOne({ ticketId: id }, { $set: { ai_engineer_draft: null } });
+    // A different organization on the stored task must block a successor even when the actor can read today's ticket.
+    await db.Supportee.updateOne({ ticketId: id }, { $set: { 'ai_engineer.org_ref': orgRef(ORG_B) } });
+    await expect(handoff(STAFF.sam, id, await tagOf(id))).rejects.toMatchObject({ code: 'canary_revision_ineligible' });
+    await db.Supportee.updateOne({ ticketId: id }, { $set: { 'ai_engineer.org_ref': orgRef(ORG_A) } });
+    // A linked client appears: ineligible before RBAC, even with a valid revision-2 button.
+    await db.Supportee.updateOne({ ticketId: id }, { $set: { linked_client_id: 'client-1' } });
+    await expect(handoff(STAFF.sam, id, await tagOf(id))).rejects.toMatchObject({ code: 'canary_ticket_ineligible' });
+    await db.Supportee.updateOne({ ticketId: id }, { $unset: { linked_client_id: 1 } });
+    // v1 start stays refused for the v2-owned admitted ticket.
+    await db.Supportee.updateOne({ ticketId: id }, { $set: { staff_card_chat_id: '-100', staff_card_message_id: 1, staff_card_thread_id: null } });
+    expect(await press(STAFF.sam, `ae:start:${id}`, true))
+      .toEqual([['В пробном режиме эта заявка передаётся ИИ только кнопкой v2 в личном чате с ботом.', true]]);
+    expect(await job(id)).toEqual(first);
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(opsBefore);
+    expect(sent.filter((m) => !m.to.startsWith('-100'))).toEqual([]);
   });
 });
