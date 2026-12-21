@@ -17,8 +17,8 @@ import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { refreshStaffCard } from './ticket-ui';
 import { orgBindingAllowed, parseOrgAiBindings, type OrgAiBindings } from './ainok-org-ai-bindings';
 import { MANUAL_MESSENGER, MANUAL_USER_PREFIX } from './manual-ticket-guard';
-import { currentWindowsLink, inventoryConfirms, windowsLinkRequestError, writeWindowsLink, type WindowsLinkConfig,
-  type WindowsLinkRequest } from './ainok-windows-link';
+import { currentWindowsLink, inventoryConfirms, parseWindowsLinkConfig, windowsLinkRequestError, writeWindowsLink,
+  type WindowsLinkConfig, type WindowsLinkRequest } from './ainok-windows-link';
 
 /**
  * AINOK2 -> support-bot ticket operations on the one existing MongoDB ticket system.
@@ -183,11 +183,8 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
   const orgAi = parseOrgAiBindings(config.orgAiBindings, sourceInstance);
   /** Exact OrgRef (authority, sourceInstance, id) -> allowed catalog references; none without explicit configuration. */
   const aiAllowed = (org: OrgRef, b: { binding_id: unknown; binding_version: unknown }) => orgBindingAllowed(orgAi, org, b);
-  const windowsLink = config.windowsLink;
-  if (windowsLink !== undefined && (!windowsLink || typeof windowsLink.inventory?.verify !== 'function'
-    || (windowsLink.exposeInContext !== undefined && typeof windowsLink.exposeInContext !== 'boolean'))) {
-    throw new Error('invalid windows link binding');
-  }
+  // Absent: off. Present: only the exact current shape with the declared scoped verifier interface, else refused.
+  const windowsLink = parseWindowsLinkConfig(config.windowsLink);
   const store = new EngineerStore(engineerPolicy);
   const express = require('express');
   const router = express.Router();
@@ -278,9 +275,11 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     } catch { bindings = []; }
     const manage = !!ticket.assigned_to && ticket.status !== 'closed'
       && team.canManageTicket(staff, ticket.assigned_to, ticket.routing?.team_id);
-    // Opt-in only: the current link of THIS reader, re-confirmed by Inventory now; otherwise the key is absent.
+    // Opt-in only: the current link of THIS reader, re-confirmed by Inventory now for the principal authorize()
+    // admitted on this read path, operation 'read'; otherwise the key is absent.
     const link = windowsLink?.exposeInContext === true && manage ? currentWindowsLink(ticket, org, staff) : null;
-    const windows = link && windowsLink && await inventoryConfirms(windowsLink.inventory, org, link.asset_id, link.installation_id)
+    const windows = link && windowsLink
+      && await inventoryConfirms(windowsLink.inventory, org, link.asset_id, link.installation_id, principal, 'read')
       ? { windows_link: link } : {};
     return {
       schema_version: 1, source: { authority: 'support-bot', instance: sourceInstance },
@@ -688,8 +687,10 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       if (req.op === 'link') {
         if (prior && prior.asset_id === req.asset_id && prior.installation_id === req.installation_id
           && prior.symptom === req.symptom) deny(409, 'unchanged');
-        // Another organization's asset and an unknown one are indistinguishable.
-        if (!await inventoryConfirms(windowsLink.inventory, org, req.asset_id as string, req.installation_id as string)) {
+        // Another organization's asset and an unknown one are indistinguishable. Inventory is asked for the principal
+        // that authorize() admitted just now (never the body, never a Telegram ID), operation 'link'.
+        if (!await inventoryConfirms(windowsLink.inventory, org, req.asset_id as string, req.installation_id as string,
+          a.principal, 'link')) {
           deny(409, 'asset_unavailable');
         }
         // Inventory is a separate source: re-check current authority and the same ticket version after waiting for it.

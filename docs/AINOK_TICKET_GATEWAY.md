@@ -208,6 +208,18 @@ access and the link after assembling the response. A concurrent change can rejec
 off until the consuming host supports these fields and revalidates the association before dispatch.
 No production Inventory adapter is enabled by this change.
 
+The Inventory verifier must opt in to the scoped interface. It sets
+`interface_version: 'pl09.inventory_verifier.principal_operation.v1'` and declares
+`verify(request, context)` with exactly two parameters. The `request` stays the unchanged #74 body
+`{org_ref, asset_id, installation_id}`, and so does the expected answer. `context` is a separate frozen
+`{principal_ref, operation}`. `principal_ref` is the principal that `authorize()` has just admitted on that path.
+`operation` is `read` for GET context and `link` for the link write. Neither field comes from the request body.
+The context never contains a Telegram ID, project or rights. The bot does not retry with another principal and
+does not fall back to an unscoped call. The gateway refuses construction, which closes only the ticket gateway, when the
+binding is a legacy verifier without the marker or uses another marker. It also refuses a one-argument or rest-argument
+`verify`, unknown (stale) binding keys and a non-boolean `exposeInContext`. The binding is copied at
+construction. Without `staffWindowsLink` the feature stays disabled.
+
 See `test/ainok-windows-link.test.ts` and the MongoDB suite in `test/mongo/ainok-ticket-gateway.mongo.test.ts`.
 
 ## Never done here

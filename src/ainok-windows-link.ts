@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import * as db from './db';
-import { parseOrgRef, sameOrgRef, type OrgRef } from './organization-domain';
+import { parseOrgRef, sameOrgRef, validatePrincipalRef, type OrgRef } from './organization-domain';
 
 /**
  * PR93 PL09: authoritative link of ONE open ticket to a verified Inventory Windows asset + installation, for deep
@@ -15,11 +15,48 @@ export interface WindowsTicketLink {
   asset_id: string; installation_id: string; symptom: WindowsLinkSymptom;
   link_revision: number; org_binding_version: number; ai_epoch: number;
 }
+/**
+ * The only accepted verifier interface. An adapter declares it explicitly to show it consumes the scoped context;
+ * a verifier without it (including the earlier one-argument form) is refused at construction, never called.
+ */
+export const INVENTORY_VERIFIER_INTERFACE = 'pl09.inventory_verifier.principal_operation.v1';
+/** read: GET /context reconfirmation; link: the link write. Fixed by the calling path, never taken from a request. */
+export type InventoryOperation = 'read' | 'link';
+/**
+ * Trusted call context, passed separately from the unchanged #74 request: the principal_ref that authorize() just
+ * admitted on this path and the path's operation. No Telegram ID, project, rights or body data.
+ */
+export interface InventoryCallContext { readonly principal_ref: string; readonly operation: InventoryOperation }
 /** Trusted host adapter to Inventory. Must return exactly {org_ref, asset_id, installation_id} of a same-org record. */
 export interface InventoryVerifier {
-  verify(request: { org_ref: OrgRef; asset_id: string; installation_id: string }): Promise<unknown>;
+  readonly interface_version: typeof INVENTORY_VERIFIER_INTERFACE;
+  verify(request: { org_ref: OrgRef; asset_id: string; installation_id: string }, context: InventoryCallContext): Promise<unknown>;
 }
 export interface WindowsLinkConfig { inventory: InventoryVerifier; /** Opt-in for GET /context; off by default. */ exposeInContext?: boolean }
+
+const CONFIG_KEYS = ['inventory', 'exposeInContext'];
+/**
+ * Validate the trusted binding once at construction. Absent: feature off (undefined). Anything else must be exactly
+ * the current shape: no unknown (stale) keys, the declared scoped interface and a two-parameter verify(); otherwise
+ * it throws and the caller closes the gateway. Returns a frozen copy, so later mutation of the binding is ignored.
+ */
+export function parseWindowsLinkConfig(value: unknown): Readonly<WindowsLinkConfig> | undefined {
+  if (value === undefined) return undefined;
+  const invalid = () => new Error('invalid windows link binding');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
+  const c = value as Record<string, unknown>;
+  if (Object.keys(c).some((k) => !CONFIG_KEYS.includes(k))) throw invalid();
+  if (c.exposeInContext !== undefined && typeof c.exposeInContext !== 'boolean') throw invalid();
+  const inventory = c.inventory as Record<string, unknown> | null | undefined;
+  if (!inventory || typeof inventory !== 'object' || inventory.interface_version !== INVENTORY_VERIFIER_INTERFACE) throw invalid();
+  const verify = inventory.verify;
+  if (typeof verify !== 'function' || verify.length !== 2) throw invalid();
+  const adapter: InventoryVerifier = Object.freeze({
+    interface_version: INVENTORY_VERIFIER_INTERFACE,
+    verify: (verify as InventoryVerifier['verify']).bind(inventory),
+  });
+  return Object.freeze({ inventory: adapter, exposeInContext: c.exposeInContext === true });
+}
 
 export type WindowsLinkRequest = {
   op: 'link' | 'unlink'; org_id: string; version: string;
@@ -51,10 +88,17 @@ export function windowsLinkRequestError(body: unknown): string | null {
   return null;
 }
 
-/** Fresh Inventory confirmation that asset + installation belong to exactly this OrgRef. Any doubt is false. */
-export async function inventoryConfirms(inventory: InventoryVerifier, org: OrgRef, asset_id: string, installation_id: string): Promise<boolean> {
+/**
+ * Fresh Inventory confirmation that asset + installation belong to exactly this OrgRef, asked on behalf of the
+ * authorized principal for one operation. The request stays the exact #74 body; the context is a separate argument.
+ * Any doubt (malformed principal or operation, verifier error, any other answer) is false.
+ */
+export async function inventoryConfirms(inventory: InventoryVerifier, org: OrgRef, asset_id: string, installation_id: string,
+  principal_ref: string, operation: InventoryOperation): Promise<boolean> {
   try {
-    const r = await inventory.verify({ org_ref: { ...org }, asset_id, installation_id }) as Record<string, unknown> | null;
+    if (inventory.interface_version !== INVENTORY_VERIFIER_INTERFACE || (operation !== 'read' && operation !== 'link')) return false;
+    const context: InventoryCallContext = Object.freeze({ principal_ref: validatePrincipalRef(principal_ref), operation });
+    const r = await inventory.verify({ org_ref: { ...org }, asset_id, installation_id }, context) as Record<string, unknown> | null;
     if (!r || typeof r !== 'object' || Object.keys(r).sort().join(',') !== 'asset_id,installation_id,org_ref') return false;
     return sameOrgRef(parseOrgRef(r.org_ref, org.instance), org) && r.asset_id === asset_id && r.installation_id === installation_id;
   } catch { return false; }

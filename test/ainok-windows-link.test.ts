@@ -57,7 +57,7 @@ jest.mock('../src/ticket-ui', () => ({ refreshStaffCard: jest.fn() }));
 jest.mock('../src/middleware', () => ({ reply: jest.fn(), sendMessage: jest.fn() }));
 
 import { AinokTicketOperation, createAinokTicketRouter } from '../src/ainok-ticket-gateway';
-import { windowsLinkRequestError } from '../src/ainok-windows-link';
+import { INVENTORY_VERIFIER_INTERFACE, windowsLinkRequestError } from '../src/ainok-windows-link';
 import * as gatewayDb from '../src/db';
 const express = require('express');
 
@@ -67,9 +67,14 @@ const A1 = '901', I1 = '22222222-2222-4222-8222-222222222222';
 const A2 = '9007199254740993', I2 = 'node-ABC:os_43.2';
 const principals = { 'ainok2:alice': '7001', 'ainok2:bob': '7002', 'ainok2:ghost': '7999', 'ainok2:carol': '7009' };
 let decision: any; let inventoryOrg: Record<string, string>; let inventoryCalls: number;
+/** Every (request, context) pair the Inventory verifier received, in call order. */
+let inventorySeen: Array<{ request: any; context: any; frozen: boolean }>;
+/** A scoped verifier: declares the interface and takes (request, context). */
+const scoped = (fn: (q: any, ctx: any) => Promise<unknown>) => ({ interface_version: INVENTORY_VERIFIER_INTERFACE,
+  verify: async (q: any, ctx: any) => { inventorySeen.push({ request: q, context: ctx, frozen: Object.isFrozen(ctx) }); return fn(q, ctx); } });
 
 beforeEach(() => {
-  mockState.writes = 0; inventoryCalls = 0;
+  mockState.writes = 0; inventoryCalls = 0; inventorySeen = [];
   mockState.ticket = { ticketId: 42, status: 'open', assigned_to: '7001', common_visible: false, ai_epoch: 3,
     organization_ref: orgRef(), organization_binding_version: 2, routing: { team_id: null, version: 5 },
     updated_at: new Date(1_700_000_000_000) };
@@ -78,14 +83,14 @@ beforeEach(() => {
   jest.spyOn(AinokTicketOperation, 'find').mockReturnValue({ sort: () => ({ limit: () => ({ lean: async () => [] }) }) } as any);
 });
 
-function router(windowsLink: any = { inventory: { verify: async (r: any) => {
+function router(windowsLink: any = { inventory: scoped(async (r: any) => {
   inventoryCalls++;
   const owner = inventoryOrg[`${r.asset_id}/${r.installation_id}`];
   if (!owner) throw new Error('not found');
   return { org_ref: orgRef(owner), asset_id: r.asset_id, installation_id: r.installation_id };
-} } }) {
+}) }, reader = 'ainok2:alice') {
   return createAinokTicketRouter({ sourceInstance: INSTANCE, staffPrincipals: principals,
-    workloadVerifier: { verify: async () => ({ principal_ref: 'ainok2:alice' }) } as any,
+    workloadVerifier: { verify: async () => ({ principal_ref: reader }) } as any,
     centralAuthorizer: { authorize: async () => decision }, ...(windowsLink === null ? {} : { windowsLink }) });
 }
 const version = () => { const t = mockState.ticket; return [+t.updated_at, t.routing?.version ?? '-', t.status, t.assigned_to || ''].join('.'); };
@@ -162,6 +167,9 @@ describe('host primitive: denials (no write)', () => {
     const r = await router().windowsTicketLink(principal, 42, body);
     expect(r.json.error).toBe(error);
     expect(mockState.writes).toBe(0);
+    // Inventory is reached only after authorize() admitted the principal, and then only on its behalf.
+    if (error !== 'asset_unavailable') expect(inventorySeen).toEqual([]);
+    for (const s of inventorySeen) expect(s.context).toEqual({ principal_ref: 'ainok2:alice', operation: 'link' });
   });
 
   test.each([
@@ -173,16 +181,25 @@ describe('host primitive: denials (no write)', () => {
   });
 
   test('ticket changes while Inventory answers: CAS rechecked, nothing written', async () => {
-    const r = router({ inventory: { verify: async (q: any) => {
+    const r = router({ inventory: scoped(async (q: any) => {
       mockState.ticket.routing.version = 6;
       return { org_ref: orgRef(), asset_id: q.asset_id, installation_id: q.installation_id };
-    } } });
+    }) });
     expect((await r.windowsTicketLink('ainok2:alice', 42, req())).json.error).toBe('ticket_changed');
     expect(mockState.writes).toBe(0);
   });
 
+  test('central RBAC revoked while Inventory answers: recheck denies, nothing written', async () => {
+    const r = router({ inventory: scoped(async (q: any) => {
+      decision.allowed = false;
+      return { org_ref: orgRef(), asset_id: q.asset_id, installation_id: q.installation_id };
+    }) });
+    expect((await r.windowsTicketLink('ainok2:alice', 42, req())).json.error).toBe('forbidden');
+    expect(mockState.writes).toBe(0);
+  });
+
   test('malformed Inventory answer fails closed', async () => {
-    const r = router({ inventory: { verify: async (q: any) => ({ org_ref: orgRef(), asset_id: q.asset_id, installation_id: q.installation_id, ok: true }) } });
+    const r = router({ inventory: scoped(async (q: any) => ({ org_ref: orgRef(), asset_id: q.asset_id, installation_id: q.installation_id, ok: true })) });
     expect((await r.windowsTicketLink('ainok2:alice', 42, req())).json.error).toBe('asset_unavailable');
   });
 
@@ -197,7 +214,7 @@ describe('host primitive: denials (no write)', () => {
   test('disabled without a trusted binding; malformed binding refused', async () => {
     expect((await router(null).windowsTicketLink('ainok2:alice', 42, req())).json.error).toBe('feature_disabled');
     expect(() => router({ inventory: {} })).toThrow('invalid windows link binding');
-    expect(() => router({ inventory: { verify: async () => null }, exposeInContext: 'yes' })).toThrow();
+    expect(() => router({ inventory: scoped(async () => null), exposeInContext: 'yes' })).toThrow('invalid windows link binding');
   });
 
   test('database failure is reported as unavailable, never as success', async () => {
@@ -209,12 +226,12 @@ describe('host primitive: denials (no write)', () => {
 
 describe('GET /context exposure', () => {
   const linked = async (cfg?: any) => { const r = router(cfg); await r.windowsTicketLink('ainok2:alice', 42, req()); return r; };
-  const expose = { exposeInContext: true, inventory: { verify: async (q: any) => {
+  const expose = { exposeInContext: true, inventory: scoped(async (q: any) => {
     inventoryCalls++;
     const owner = inventoryOrg[`${q.asset_id}/${q.installation_id}`];
     if (!owner) throw new Error('nf');
     return { org_ref: orgRef(owner), asset_id: q.asset_id, installation_id: q.installation_id };
-  } } };
+  }) };
 
   test('off by default: response has no windows_link key', async () => {
     const r = await linked();
@@ -253,5 +270,74 @@ describe('GET /context exposure', () => {
     expect(seen.ticket.ticket_id).toBe(42);
     expect(seen).not.toHaveProperty('windows_link');
     expect((await getContext(r)).body).toHaveProperty('windows_link');
+  });
+  test('central RBAC denies the read: 403 and Inventory is never asked', async () => {
+    const r = await linked(expose);
+    inventorySeen = []; decision.allowed = false;
+    const { status, body } = await getContext(r);
+    expect([status, body]).toEqual([403, { schema_version: 1, error: 'forbidden' }]);
+    expect(inventorySeen).toEqual([]);
+  });
+});
+
+describe('scoped Inventory interface: authorized principal and operation, separate from the #74 request', () => {
+  const answer = async (q: any) => ({ org_ref: orgRef(), asset_id: q.asset_id, installation_id: q.installation_id });
+
+  test('link path: exact #74 request plus {principal_ref, operation: link} from authorize()', async () => {
+    expect((await router().windowsTicketLink('ainok2:alice', 42, req())).status).toBe(200);
+    expect(inventorySeen).toEqual([{ request: { org_ref: orgRef(), asset_id: A1, installation_id: I1 },
+      context: { principal_ref: 'ainok2:alice', operation: 'link' }, frozen: true }]);
+  });
+
+  test('read path: exact #74 request plus {principal_ref, operation: read} of the signed reader', async () => {
+    const r = router({ exposeInContext: true, inventory: scoped(answer) }, 'ainok2:carol');
+    await router({ inventory: scoped(answer) }).windowsTicketLink('ainok2:alice', 42, req());
+    inventorySeen = [];
+    // carol (admin) may manage but did not link: no Inventory read on her behalf at all.
+    expect((await getContext(r)).body).not.toHaveProperty('windows_link');
+    expect(inventorySeen).toEqual([]);
+    const mine = router({ exposeInContext: true, inventory: scoped(answer) });
+    expect((await getContext(mine)).body).toHaveProperty('windows_link');
+    expect(inventorySeen).toEqual([{ request: { org_ref: orgRef(), asset_id: A1, installation_id: I1 },
+      context: { principal_ref: 'ainok2:alice', operation: 'read' }, frozen: true }]);
+  });
+
+  test('the verifier must declare the scoped interface: legacy and stale bindings are refused', () => {
+    const legacy = { verify: async (q: any) => answer(q) };
+    const cases: unknown[] = [
+      { inventory: legacy },                                                                  // earlier unscoped verifier
+      { inventory: { ...legacy, interface_version: 'pl09.inventory_verifier.v0' } },        // unknown/old interface
+      { inventory: { interface_version: INVENTORY_VERIFIER_INTERFACE, verify: async (q: any) => answer(q) } }, // ignores context
+      { inventory: { interface_version: INVENTORY_VERIFIER_INTERFACE, verify: async (...a: any[]) => answer(a[0]) } },
+      { inventory: scoped(answer), principal_ref: 'ainok2:alice' },                          // principal never from config
+      { inventory: scoped(answer), operation: 'link' },
+      { inventory: scoped(answer), legacyVerifier: true },                                    // any stale key
+      'enabled', [{ inventory: scoped(answer) }],
+    ];
+    for (const c of cases) expect(() => router(c)).toThrow('invalid windows link binding');
+    expect(inventorySeen).toEqual([]);
+  });
+
+  test('the binding is copied at construction: swapping verify later is not picked up', async () => {
+    const binding: any = { inventory: scoped(answer) };
+    const r = router(binding);
+    binding.inventory.verify = async () => { throw new Error('stale verifier'); };
+    binding.inventory = { verify: async () => { throw new Error('must not be called'); } };
+    expect((await r.windowsTicketLink('ainok2:alice', 42, req())).status).toBe(200);
+    expect(inventorySeen).toHaveLength(1);
+  });
+
+  test('the request body cannot carry a principal, operation, project or Telegram ID', () => {
+    for (const k of ['principal_ref', 'operation', 'project_id', 'telegram_id']) {
+      expect(windowsLinkRequestError({ ...req(), [k]: 'ainok2:carol' })).toBe(k);
+    }
+  });
+
+  test('a verifier error or a refusal for this principal fails closed', async () => {
+    const refuse = router({ inventory: scoped(async (q: any, ctx: any) => (ctx.principal_ref === 'ainok2:alice' ? null : answer(q))) });
+    expect((await refuse.windowsTicketLink('ainok2:alice', 42, req())).json.error).toBe('asset_unavailable');
+    const broken = router({ inventory: scoped(async () => { throw new Error('inventory down'); }) });
+    expect((await broken.windowsTicketLink('ainok2:alice', 42, req())).json.error).toBe('asset_unavailable');
+    expect(mockState.writes).toBe(0);
   });
 });
