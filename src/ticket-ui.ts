@@ -178,7 +178,15 @@ async function privateButtons(ticket: ISupportee): Promise<Button[][]> {
     rows.unshift([{ text: 'Передать другой команде', callback_data: `tc:teams:${ticket.ticketId}` }]);
   }
   const version = ticket.routing?.version ?? +new Date(ticket.updated_at);
-  return rows.map(row => row.map(button => ({ ...button,
+  // In the private chat only the read-only `ae:view` works; group-only AI actions would be dead buttons here.
+  let hasView = false;
+  return rows.map(row => row.filter(b => {
+    if (!b.callback_data?.startsWith('ae:')) return true;
+    if (hasView || b.callback_data !== `ae:view:${ticket.ticketId}`) return false;
+    hasView = true;
+    return true;
+  }))
+    .filter(row => row.length).map(row => row.map(button => ({ ...button,
     ...(button.callback_data?.startsWith('tc:') && !/^tc:(open|h):/.test(button.callback_data)
       ? { callback_data: `${button.callback_data}:v${version}` } : {}),
   })));
@@ -717,6 +725,10 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
   }
   if (p[0] === 'sn') return staffNameEditor.handleCallback(ctx, p);
   if (p[0] === 'ae') {
+    // Private card: read-only result view only (gateway-authorized); every other AI action stays group-only.
+    if (p[1] === 'view' && isStaffPrivate(ctx)) {
+      return engineerUI.handlePrivateResultView(ctx, p);
+    }
     if (!staffSurface(ctx)) { await ctx.answerCbQuery('Недоступно вне рабочей группы/темы.', true); return true; }
     const aiTicket = await db.getTicketById(Number(p[2]), null);
     if (!aiTicket || !visibility.isCommonTicket(aiTicket) || !visibility.canViewTicket(String(ctx.from.id), aiTicket)) {

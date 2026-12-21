@@ -8,7 +8,7 @@ import { EngineerStore, EngineerTicket, readEngineerRevision } from './ai-engine
 import { engineerPolicy } from './ai-engineer-bridge';
 import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { engineerReady } from './ai-engineer-readiness';
-import { isCommonTicket } from './ticket-visibility';
+import { canViewTicket, isCommonTicket } from './ticket-visibility';
 import { refreshStaffCard, isStaffPrivate } from './ticket-ui';
 import { ticketVersion } from './board-api';
 import { telegramVersionTag, telegramCanaryRevisionEligible } from './ainok-ticket-gateway';
@@ -223,6 +223,52 @@ export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): 
   } catch (error) {
     const code = error instanceof ai.EngineerError ? error.code : '';
     await ctx.answerCbQuery(CALLBACK_HINT[code] || `Действие недоступно или устарело. ${STALE_ACTION}`, true);
+  }
+  return true;
+}
+// --- Read-only view of an existing AI result from the private staff card (gateway-authorized, no actions) ---
+type ResultView = { revision: number; version: number; state: ai.EngineerState; failure_code: string | null; current: boolean;
+  conclusion: ai.EngineerTask['conclusion'] };
+type TelegramResultView = (telegramId: string, ticketId: number) => Promise<ResultView>;
+let telegramResultView: TelegramResultView | null = null;
+export function setTelegramResultView(fn: TelegramResultView | null): void { telegramResultView = fn; }
+const VIEW_DENIED: Record<number, string> = {
+  403: 'просмотр разрешён только оператору, запросившему задание и по-прежнему ответственному за заявку, при действующих правах',
+  404: 'сохранённый результат недоступен',
+  409: 'данные заявки или условия доступа изменились. Откройте актуальную карточку',
+  503: 'центральная проверка прав временно недоступна — повторите позже',
+};
+/**
+ * ae:view from the staff member's own private chat. The caller (ticket-ui) has already required isStaffPrivate and
+ * ticket visibility. Text is shown only after the gateway's fresh central read authorization; otherwise only the status.
+ * Never writes, never offers handoff/rework/cancel, never treats a stale result as current.
+ */
+export async function handlePrivateResultView(ctx: Context, p: string[]): Promise<boolean> {
+  const id = Number(p[2]);
+  try {
+    ai.requireEngineer(p[1] === 'view' && p.length === 3 && String(id) === p[2] && Number.isSafeInteger(id) && id > 0 && isStaffPrivate(ctx)
+      && ctx.session?.admin && typeof ctx.from?.id === 'number' && Number.isSafeInteger(ctx.from.id) && ctx.from.id > 0, 'not_authorized');
+    const ticket = await db.getTicketById(id, null);
+    ai.requireEngineer(ticket?.ai_engineer && canViewTicket(actor(ctx), ticket), 'task_missing');
+    const status = escape(engineerStatus(ticket!));
+    let view: ResultView | null = null, reason = 'проверка прав через центральный доступ сейчас не подключена';
+    if (telegramResultView) {
+      try { view = await telegramResultView(actor(ctx), id); }
+      catch (error) { reason = VIEW_DENIED[(error as { status?: number }).status ?? 0] || VIEW_DENIED[503]; }
+    }
+    if (!view) {
+      await panel(ctx, `<b>Заключение ИИ</b> · №${id}\nСтатус: ${status}.\nТекст здесь не показан: ${escape(reason)}.\n`
+        + 'Не запускайте ИИ повторно. Если доступ не восстановился, продолжайте работу по заявке вручную.', [back(id)]);
+    } else {
+      const head = view.current ? '' : '⚠️ <b>Только чтение: задание устарело</b> (права или настройки ИИ изменились после него). '
+        + 'Это не актуальное заключение; действия по нему недоступны.\n\n';
+      await panel(ctx, head + (view.conclusion ? conclusionText({ ...view, input: { goal: 'Внутреннее заключение', history: '', feedback: '' }, checks: null })
+        : `<b>ИИ-инженер · редакция ${view.revision}</b>\nСтатус: ${status}. Заключение не сохранено.`)
+        + '\n\nДальше: продолжайте работу по заявке вручную.', [back(id)]);
+    }
+    await ctx.answerCbQuery();
+  } catch {
+    await ctx.answerCbQuery(`Действие недоступно или устарело. ${STALE_ACTION}`, true);
   }
   return true;
 }

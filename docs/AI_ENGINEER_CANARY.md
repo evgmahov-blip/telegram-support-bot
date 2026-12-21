@@ -165,6 +165,25 @@ The result is `START` only if every check holds. Otherwise it is `BLOCKED{reason
 Stop: on `canary_expired`, a terminal state, or any error, the controller stops polling. The owner hands off config with
 `ai_engineer_enabled: false`.
 
+## Reading a retained v2 result from the private card (after the pilot ends)
+
+The old `ae:view` path requires the staff group/topic, so the private card's «Заключение ИИ» was dead. After the pilot
+config is reverted, repair keeps the task `stale`/`authority_changed` with its conclusion. The private `ae:view` (and only
+`view`) now asks the staff gateway's `telegramResultView`: the Telegram-verified sender mapped through `staffPrincipals`,
+central `tickets.context.read` on the ticket's own OrgRef (the same right `GET /context` already uses to return
+`ai_engineer`), bot staff registry and visibility — fresh on every press. It is further narrowed to the task's requester who
+still owns the ticket (or it is unassigned) with the same owner/epoch, deployment scope and task OrgRef, and only for v2
+(`ticket_context`) tasks. This read does not change the AI enable flag, canary window or ACL. It requires a completed result and receipt.
+A worker restart that advances ai_epoch invalidates this private view even if the owner stays the same.
+The retained draft is not replayed or restored as current, and the original goal and feedback are not projected.
+
+It is read-only: no ledger, no repair, no store write, no task issue/reissue, no handoff/rework/cancel buttons, nothing to
+the client. A stale result is labelled «Только чтение: задание устарело» and is never presented as current. If the gateway is
+not mounted or any check fails, the panel shows only the status and «continue manually»; the callback answer and logs never
+carry the text. Group `ae:*` behaviour is unchanged; group-only `ae:*` actions are no longer rendered on the private card.
+Tests: `test/mongo/ainok-private-result-view.mongo.test.ts` (revocation, transfer, other operator/org/scope, group, unmounted,
+no writes).
+
 ## Tests (mock/fixture only — not live E2E)
 
 `test/ai-engineer-canary.test.ts`: parser and fail-closed matrix, vectors, window boundaries, Store with an in-memory CAS

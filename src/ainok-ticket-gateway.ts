@@ -465,8 +465,51 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     return perform(a, body, admission.request_id);
   }
 
+  /**
+   * Telegram-authenticated READ of the ticket's existing AI result, for the private staff card. No HTTP route, no
+   * ledger, no repair, no store write, no canary window, no AI enable flag: it grants exactly what GET /context already
+   * grants (central tickets.context.read on the ticket's own OrgRef, bot staff registry, visibility), narrowed further to
+   * the operator who requested the task and still owns the ticket under the same owner/epoch/scope/OrgRef. Staleness is
+   * reported (`current`), never repaired or hidden; the caller must not offer any action from this result.
+   */
+  async function telegramResultView(telegramId: string, ticketId: number) {
+    if (typeof telegramId !== 'string' || !/^\d{1,20}$/.test(telegramId) || !Number.isSafeInteger(ticketId) || ticketId < 1) deny(403, 'forbidden');
+    const mapped = [...principals].filter(([, tg]) => tg === telegramId).map(([p]) => p);
+    if (mapped.length !== 1) deny(403, 'forbidden');
+    const first = await db.getTicketById(ticketId, null);
+    let org: OrgRef;
+    try { org = parseOrgRef((first as any)?.organization_ref, sourceInstance); } catch { return deny(404, 'not found'); }
+    const a = await authorize({ principal: mapped[0], org, raw: Buffer.alloc(0), ticketId }, 'tickets.context.read');
+    if (a.staff !== telegramId) deny(403, 'forbidden');
+    // Fresh read of the stored task; the authorized ticket and this read must describe the same owner/epoch/status.
+    const t = await store.read(ticketId) as any, job: ai.EngineerTask | null = t?.ai_engineer ?? null;
+    if (!job) deny(404, 'task_missing');
+    let freshOrg: OrgRef;
+    try { freshOrg = parseOrgRef(t.organization_ref, sourceInstance); } catch { return deny(404, 'not found'); }
+    if (t.ticketId !== ticketId || !sameOrgRef(freshOrg, org) || !visibility.canViewTicket(telegramId, t)
+      || !team.getStaffRole(telegramId) || !team.canPerformAction(telegramId, 'reply') || t.ai_banned) deny(403, 'forbidden');
+    const before = a.ticket.ai_engineer;
+    if (!before || before.request_id !== job.request_id || before.version !== job.version
+      || before.revision !== job.revision || ticketVersion(a.ticket) !== ticketVersion(t)) deny(409, 'ticket_changed');
+    const owner = t.assigned_to ?? null, epoch = t.ai_epoch ?? 0;
+    if (owner !== (a.ticket.assigned_to ?? null) || epoch !== ((a.ticket as any).ai_epoch ?? 0) || t.status !== a.ticket.status) deny(409, 'ticket_changed');
+    let taskOrg: OrgRef | null = null;
+    try { taskOrg = job.org_ref ? parseOrgRef(job.org_ref, sourceInstance) : null; } catch { taskOrg = null; }
+    if (!job.ticket_context || !taskOrg || !sameOrgRef(taskOrg, org)                       // v2 result of THIS organization
+      || job.ticket_id !== ticketId || job.scope !== engineerPolicy().scope              // same deployment scope
+      || job.requested_by !== telegramId || job.expected_owner !== owner
+      || (owner !== null && owner !== telegramId)) deny(403, 'forbidden');
+    if (job.ticket_epoch !== epoch) deny(409, 'ticket_changed');
+    if (!job.conclusion || !job.summarizer_receipt || job.projection_pending || job.continuation
+      || job.execution_allowed !== false || !['awaiting_operator', 'handed_off', 'stale'].includes(job.state)) deny(404, 'not_ready');
+    return { revision: job.revision, version: job.version,
+      state: job.state, failure_code: job.failure_code ?? null, current: job.state !== 'stale' && ai.current(job, t, engineerPolicy()),
+      conclusion: job.conclusion };
+  }
+
   router.use((_req: any, res: any) => fail(res, 404, 'not found'));
   router.telegramCanaryHandoff = telegramCanaryHandoff;
+  router.telegramResultView = telegramResultView;
   return router;
 }
 

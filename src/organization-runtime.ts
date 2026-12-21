@@ -7,7 +7,7 @@ import { createOrganizationReadRouter, type CentralAuthorizer } from './organiza
 import { createAinokTicketRouter, PATH as TICKET_PATH, type OrgAiBindings } from './ainok-ticket-gateway';
 import { validatePrincipalRef } from './organization-domain';
 import * as log from './logger';
-import { setTelegramHandoff } from './ai-engineer-ui';
+import { setTelegramHandoff, setTelegramResultView } from './ai-engineer-ui';
 
 /** Server-owned dependencies, never supplied by a request or a browser. */
 export interface PrivateOrganizationRuntimeBinding {
@@ -81,10 +81,11 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
         } catch { tickets = undefined; log.error('AINOK2 ticket gateway binding unavailable; ticket access disabled'); }
         // The Telegram canary entry exists exactly when this gateway (its RBAC, staff map, org bindings) does.
         setTelegramHandoff(tickets ? tickets.telegramCanaryHandoff : null);
+        setTelegramResultView(tickets ? tickets.telegramResultView : null);
       }
     } catch {
       // Never log key material, adapter errors, or central credentials.
-      router = undefined; tickets = undefined; setTelegramHandoff(null);
+      router = undefined; tickets = undefined; setTelegramHandoff(null); setTelegramResultView(null);
       log.error('Private organization API binding unavailable; access disabled');
     }
   }
