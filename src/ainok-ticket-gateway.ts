@@ -11,7 +11,7 @@ import { boardRequest, colleagues, ticketVersion } from './board-api';
 import { WorkError, finishWork } from './engineer-work';
 import { staffRef } from './board-access';
 import { staffDisplayName } from './staff-names';
-import { EngineerStore, captureTicketContext, engineerRequestArchived } from './ai-engineer-store';
+import { EngineerStore, captureTicketContext, engineerRequestArchived, readEngineerRevision } from './ai-engineer-store';
 import { engineerPolicy } from './ai-engineer-bridge';
 import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { refreshStaffCard } from './ticket-ui';
@@ -107,6 +107,31 @@ export const AinokTicketOperation = (mongoose.models.AinokTicketOperation as mon
   || mongoose.model<OperationRecord>('AinokTicketOperation', OperationSchema);
 
 function digest(value: unknown): string { return createHash('sha256').update(ai.canonical(value)).digest('hex'); }
+/** Recorded verbatim in the ledger result of every successful ai_handoff. */
+const AI_HANDOFF_MESSAGE = 'Задание передано ИИ-инженеру. Ответ клиенту не отправляется.';
+/** Ticket events that move ownership, status or visibility. Any of them after a task was created voids its retained read. */
+const AUTHORITY_EVENTS = ['ticket.taken', 'ticket.assigned', 'ticket.transferred', 'ticket.closed', 'ticket.reopened',
+  'ticket.waiting', 'ticket.waiting_user', 'ticket.resumed', 'ticket.visibility_changed', 'ticket.queue_changed', 'ticket.escalated'];
+/** Exact persisted shapes of one successful ai_handoff ledger record (see perform() and aiView()). */
+const LEDGER_KEYS = ['_id', 'principal_ref', 'org_id', 'ticket_id', 'op', 'request_digest', 'receipt_key', 'state', 'status',
+  'result', 'created_at', 'finished_at'];
+const LEDGER_RESULT_KEYS = ['schema_version', 'op', 'ticket_id', 'ledger_id', 'message', 'ai_engineer'];
+const LEDGER_VIEW_KEYS = ['state', 'revision', 'request_id', 'binding', 'failure_code', 'execution_allowed', 'evidence',
+  'conclusion', 'customer_reply_draft'];
+function exactKeys(value: unknown, keys: string[]): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every(k => Object.prototype.hasOwnProperty.call(value, k));
+}
+/** Same canonical content; malformed (non-canonical) values never compare equal. */
+function same(a: unknown, b: unknown): boolean {
+  try { return digest(a) === digest(b); } catch { return false; }
+}
+/** True when an audit list is malformed or has any entry at/after `since` (ms). Missing or empty lists are clean. */
+function auditSince(list: unknown, since: number): boolean {
+  if (list === undefined || list === null) return false;
+  if (!Array.isArray(list)) return true;
+  return list.some((e) => { const at = new Date((e as { at?: unknown } | null)?.at as any).getTime(); return !Number.isFinite(at) || at >= since; });
+}
 /** Stable UUIDv4-shaped identity so an AI handoff replay reuses its request id. */
 function derivedUuid(...parts: string[]): string {
   const h = createHash('sha256').update(parts.join('\0')).digest('hex').split('');
@@ -308,7 +333,7 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       // Drain the ai.task_submitted audit outbox exactly as the bot worker does; the bridge only
       // hands out tasks without a pending projection. A failure here is left to the worker.
       try { job = (await store.repair(id)) ?? job; } catch { /* retried by the AI engineer worker */ }
-      return { message: 'Задание передано ИИ-инженеру. Ответ клиенту не отправляется.', ai_engineer: aiView(job) };
+      return { message: AI_HANDOFF_MESSAGE, ai_engineer: aiView(job) };
     }
     const fields = { base: body.base as number, cause: body.cause as string, actions: body.actions as string, check: body.check as string };
     if (op === 'resolution_draft') {
@@ -499,12 +524,107 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       || job.ticket_id !== ticketId || job.scope !== engineerPolicy().scope              // same deployment scope
       || job.requested_by !== telegramId || job.expected_owner !== owner
       || (owner !== null && owner !== telegramId)) deny(403, 'forbidden');
-    if (job.ticket_epoch !== epoch) deny(409, 'ticket_changed');
+    let historical = false;
+    if (job.ticket_epoch !== epoch) {
+      // A changed epoch alone never grants anything. Only a completed Telegram v2 result whose exact successful ledger
+      // record and unchanged ticket prove it belongs to this reader, with the AI switched off, is shown as history.
+      if (!await retainedTelegramResult(mapped[0], telegramId, org, t, job, epoch)) deny(409, 'ticket_changed');
+      // Fresh repeated authorization and re-read: nothing may have moved while the evidence was read.
+      const again = await authorize({ principal: mapped[0], org, raw: Buffer.alloc(0), ticketId }, 'tickets.context.read');
+      const t2 = await store.read(ticketId) as any;
+      let org2: OrgRef | null = null;
+      try { org2 = parseOrgRef(t2?.organization_ref, sourceInstance); } catch { org2 = null; }
+      if (again.staff !== telegramId || !org2 || !sameOrgRef(org2, org) || ticketVersion(again.ticket) !== ticketVersion(t)
+        || ticketVersion(t2) !== ticketVersion(t) || !same(t2.ai_engineer, job) || (t2.ai_epoch ?? 0) !== epoch
+        || (t2.assigned_to ?? null) !== owner || t2.status !== t.status || t2.ai_banned !== false
+        || !visibility.canViewTicket(telegramId, t2)) deny(409, 'ticket_changed');
+      historical = true;
+    }
     if (!job.conclusion || !job.summarizer_receipt || job.projection_pending || job.continuation
       || job.execution_allowed !== false || !['awaiting_operator', 'handed_off', 'stale'].includes(job.state)) deny(404, 'not_ready');
     return { revision: job.revision, version: job.version,
-      state: job.state, failure_code: job.failure_code ?? null, current: job.state !== 'stale' && ai.current(job, t, engineerPolicy()),
+      state: job.state, failure_code: job.failure_code ?? null,
+      current: !historical && job.state !== 'stale' && ai.current(job, t, engineerPolicy()), historical,
       conclusion: job.conclusion };
+  }
+
+  /** Match the exact persisted success response for a single Telegram revision. */
+  function recordedHandoff(principal: string, org: OrgRef, job: ai.EngineerTask, records: unknown[]): boolean {
+    if (records.length !== 1 || !job.ticket_context || !job.binding) return false;
+    const ledgerId = digest([principal, derivedUuid('ainok-telegram-handoff', job.request_id)]);
+    const r = records[0] as any, res = r.result, v = res?.ai_engineer;
+    const created = r.created_at instanceof Date ? r.created_at.getTime() : NaN;
+    const finished = r.finished_at instanceof Date ? r.finished_at.getTime() : NaN;
+    if (!exactKeys(r, LEDGER_KEYS) || r._id !== ledgerId || r.principal_ref !== principal || r.org_id !== org.id
+      || r.ticket_id !== job.ticket_id || r.op !== 'ai_handoff' || r.state !== 'done' || r.status !== 200
+      || r.receipt_key !== job.request_id || typeof r.request_digest !== 'string' || !/^[0-9a-f]{64}$/.test(r.request_digest)
+      || !(created <= job.created_at && job.created_at <= finished)) return false;
+    if (!exactKeys(res, LEDGER_RESULT_KEYS) || res.schema_version !== 1 || res.op !== 'ai_handoff' || res.ticket_id !== job.ticket_id
+      || res.ledger_id !== ledgerId || res.message !== AI_HANDOFF_MESSAGE) return false;
+    if (!exactKeys(v, LEDGER_VIEW_KEYS) || v.request_id !== job.request_id || v.revision !== job.revision || v.state !== 'summarizing'
+      || v.failure_code !== null || v.execution_allowed !== false || v.conclusion !== null || v.customer_reply_draft !== null
+      || v.binding !== job.binding.display_label
+      || !exactKeys(v.evidence, ['source', 'infrastructure_checked', 'context_captured_at']) || v.evidence.source !== 'ticket_service_only'
+      || v.evidence.infrastructure_checked !== false || v.evidence.context_captured_at !== job.ticket_context.captured_at) return false;
+    return true;
+  }
+
+  /**
+   * Evidence for reading a retained result after the AI was switched off (its task epoch no longer matches). Read-only.
+   * Requires all of: AI disabled (no canary); a completed, receipted v2 revision 1/2 now stale/authority_changed with no
+   * lease, projection, continuation or draft; the reader is requester = expected owner = current owner and may still
+   * manage it; the ticket is manual, unlinked, not banned, active, in the status pinned at the task's start; no ownership,
+   * status, visibility, client-link or organization change since the task started; no pending ledger operation on the
+   * ticket; one successful ai_handoff record per revision on the ticket; exactly one ledger record for this request id,
+   * which is the Telegram handoff record of this principal (derived key), organization, ticket, request and revision,
+   * with the exact recorded response; and the archive holds exactly this task. Anything else: false.
+   */
+  async function retainedTelegramResult(principal: string, telegramId: string, org: OrgRef, t: any, job: ai.EngineerTask,
+    epoch: number): Promise<boolean> {
+    const policy = engineerPolicy();
+    if (policy.enabled !== false || policy.canary) return false;
+    if (!Number.isSafeInteger(job.ticket_epoch) || job.ticket_epoch < 0 || !Number.isSafeInteger(epoch) || epoch !== job.ticket_epoch + 1) return false;
+    if (!(job.revision === 1 || job.revision === 2) || job.state !== 'stale' || job.failure_code !== 'authority_changed'
+      || job.requested_by !== telegramId || job.expected_owner !== telegramId || (t.assigned_to ?? null) !== telegramId
+      || job.collector !== null || job.summarizer !== null || job.continuation !== null || job.projection_pending !== null
+      || job.checks !== null || job.collector_receipt !== null || typeof job.summarizer_receipt !== 'string' || !job.summarizer_receipt
+      || !job.conclusion || job.execution_allowed !== false || !(job.attempts === 1 || job.attempts === 2)
+      || !Number.isSafeInteger(job.created_at) || !job.binding) return false;
+    let pinned: ai.TicketContext;
+    try {
+      pinned = ai.validateTicketContext(job.ticket_context, job.created_at);
+      if (!same(ai.validateConclusion(job.conclusion, job), job.conclusion)) return false;
+    } catch { return false; }
+    if (t.status !== pinned.ticket_status || !telegramCanaryTicketEligible(t) || t.ai_banned !== false
+      || t.ai_engineer_draft != null || !team.canManageTicket(telegramId, t.assigned_to, t.routing?.team_id)) return false;
+    if (auditSince(t.organization_audit, job.created_at) || auditSince(t.client_link_audit, job.created_at)) return false;
+    // The operation has only org_id. Bind its request to the original full OrgRef (including instance)
+    // using the task authority recorded at submission and independently checked against the archive below.
+    const expectedAuthority = ai.digest({ ticket_id: t.ticketId, epoch: job.ticket_epoch, owner: telegramId,
+      actor: telegramId, binding: job.binding, request_id: job.request_id, revision: job.revision,
+      policy: job.policy_fingerprint, expires_at: job.expires_at, org_ref: org, ticket_context_digest: ai.digest(pinned) });
+    if (job.authority_digest !== expectedAuthority) return false;
+    const [records, done, pending, moved] = await Promise.all([
+      AinokTicketOperation.find({ receipt_key: job.request_id }).limit(2).lean(),
+      AinokTicketOperation.countDocuments({ ticket_id: t.ticketId, op: 'ai_handoff', state: 'done' }),
+      AinokTicketOperation.exists({ ticket_id: t.ticketId, state: 'pending' }),
+      db.AnalyticsEvent.exists({ ticketId: t.ticketId, type: { $in: AUTHORITY_EVENTS }, timestamp: { $gte: new Date(job.created_at) } }),
+    ]);
+    if (records.length !== 1 || pending || moved || done !== job.revision) return false;
+    if (!recordedHandoff(principal, org, job, records)) return false;
+    try {
+      if (job.revision === 2) {
+        const first = await readEngineerRevision(policy.scope, t.ticketId, job.task_id, 1);
+        if (!first || first.revision !== 1 || first.request_id === job.request_id || !same(first.org_ref, job.org_ref)
+          || first.ticket_id !== t.ticketId || first.task_id !== job.task_id || first.requested_by !== telegramId
+          || first.expected_owner !== telegramId || first.conclusion || first.summarizer_receipt) return false;
+        const prior = await AinokTicketOperation.find({ receipt_key: first.request_id }).limit(2).lean();
+        if (!recordedHandoff(principal, org, first as ai.EngineerTask, prior)) return false;
+      }
+      const mine = await readEngineerRevision(policy.scope, t.ticketId, job.task_id, job.revision);
+      if (!mine || mine.request_id !== job.request_id || !same(mine, ai.archiveSnapshot(job))) return false;
+    } catch { return false; }
+    return true;
   }
 
   router.use((_req: any, res: any) => fail(res, 404, 'not found'));

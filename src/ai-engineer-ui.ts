@@ -228,7 +228,39 @@ export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): 
 }
 // --- Read-only view of an existing AI result from the private staff card (gateway-authorized, no actions) ---
 type ResultView = { revision: number; version: number; state: ai.EngineerState; failure_code: string | null; current: boolean;
+  /** The gateway proved a retained, completed result for this reader after the AI was switched off. */
+  historical?: boolean;
   conclusion: ai.EngineerTask['conclusion'] };
+const RETAINED_MAX = 3000;
+/** Escaped text of at most `max` characters, cut on whole code points, never inside an HTML entity. */
+function clipEscaped(raw: string, max: number): string {
+  if (max < 1) return '';
+  const full = escape(raw);
+  if (full.length <= max) return full;
+  const suffix = '…', room = max - suffix.length;
+  let out = '';
+  for (const point of raw) {
+    const encoded = escape(point);
+    if (out.length + encoded.length > room) break;
+    out += encoded;
+  }
+  return out + suffix;
+}
+/** Retained result: summary and draft always shown (bounded); other sections only while space remains. */
+export function retainedResultText(revision: number, c: ai.Conclusion): string {
+  let out = `<b>ИИ-черновик · редакция ${revision}</b>\n\n${clipEscaped(c.summary, 900)}`
+    + `\n\n<b>Черновик ответа — клиенту не отправлен</b>\n${clipEscaped(c.customer_reply_draft, 1200)}`;
+  for (const [title, list] of [['Гипотезы', c.hypotheses], ['Неизвестно', c.unknowns], ['Рекомендации оператору', c.recommended_next_steps]] as const) {
+    const block = `<b>${title}</b>\n${clipEscaped(list.join('\n') || 'Нет', 600)}`;
+    const notice = '\n\nЧасть разделов скрыта из-за длины.';
+    if (out.length + block.length + 2 + notice.length > RETAINED_MAX) {
+      if (out.length + notice.length <= RETAINED_MAX) out += notice;
+      break;
+    }
+    out += `\n\n${block}`;
+  }
+  return out;
+}
 type TelegramResultView = (telegramId: string, ticketId: number) => Promise<ResultView>;
 let telegramResultView: TelegramResultView | null = null;
 export function setTelegramResultView(fn: TelegramResultView | null): void { telegramResultView = fn; }
@@ -259,6 +291,12 @@ export async function handlePrivateResultView(ctx: Context, p: string[]): Promis
     if (!view) {
       await panel(ctx, `<b>Заключение ИИ</b> · №${id}\nСтатус: ${status}.\nТекст здесь не показан: ${escape(reason)}.\n`
         + 'Не запускайте ИИ повторно. Если доступ не восстановился, продолжайте работу по заявке вручную.', [back(id)]);
+    } else if (view.historical && view.conclusion) {
+      // Two separate facts: the saved result can be read; the AI task itself is no longer active.
+      await panel(ctx, `📄 <b>Сохранённый результат ИИ</b> · №${id}\n`
+        + 'Черновик сохранён и доступен только для чтения.\n'
+        + 'Задание ИИ завершено. Клиенту ничего не отправлено.\n\n'
+        + retainedResultText(view.revision, view.conclusion), [back(id)]);
     } else {
       const head = view.current ? '' : '⚠️ <b>Только чтение: задание устарело</b> (права или настройки ИИ изменились после него). '
         + 'Это не актуальное заключение; действия по нему недоступны.\n\n';
