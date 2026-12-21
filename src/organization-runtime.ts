@@ -5,9 +5,10 @@ import { createOrganizationModel } from './organization-model';
 import { createMongooseOrganizationRepository } from './organization-repository';
 import { createOrganizationReadRouter, type CentralAuthorizer } from './organization-router';
 import { createAinokTicketRouter, PATH as TICKET_PATH, type OrgAiBindings } from './ainok-ticket-gateway';
-import { validatePrincipalRef } from './organization-domain';
+import { parseOrgRef, type OrgRef, validatePrincipalRef } from './organization-domain';
 import * as log from './logger';
 import { setTelegramHandoff, setTelegramResultView } from './ai-engineer-ui';
+import type { WindowsLinkConfig } from './ainok-windows-link';
 
 /** Server-owned dependencies, never supplied by a request or a browser. */
 export interface PrivateOrganizationRuntimeBinding {
@@ -30,7 +31,15 @@ export interface PrivateOrganizationRuntimeBinding {
    * that organization may see and hand off to. Absent: no organization gets AI resources.
    */
   staffAiBindings?: OrgAiBindings;
+  /**
+   * Optional PR93 Windows asset link: trusted Inventory verifier, plus exposeInContext (default off) for GET /context.
+   * Absent: the host primitive answers feature_disabled and GET /context is unchanged.
+   */
+  staffWindowsLink?: WindowsLinkConfig;
 }
+
+export type WindowsTicketLink = (principal: string, scope: OrgRef, ticketId: number, body: unknown) =>
+  Promise<{ status: number; json: Record<string, unknown> }>;
 
 /** Fail closed unless the staff channel is fully separate from the owner-read channel. */
 export function staffTicketVerifierConfig(binding: PrivateOrganizationRuntimeBinding) {
@@ -52,9 +61,10 @@ export function staffTicketVerifierConfig(binding: PrivateOrganizationRuntimeBin
 }
 
 /** Mount on the existing HTTP server; an unavailable binding closes only this API. */
-export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketModel: Model<any>): void {
+export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketModel: Model<any>): WindowsTicketLink | null {
   let router: any;
   let tickets: any;
+  let windowsTicketLink: WindowsTicketLink | null = null;
   if (modulePath) {
     try {
       if (typeof modulePath !== 'string' || !isAbsolute(modulePath)) throw new Error('absolute binding path required');
@@ -77,15 +87,29 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
           tickets = createAinokTicketRouter({ sourceInstance: binding.sourceInstance,
             workloadVerifier: createHmacWorkloadVerifier(staffTicketVerifierConfig(binding)),
             centralAuthorizer: binding.centralAuthorizer, staffPrincipals: binding.staffPrincipals!,
-            orgAiBindings: binding.staffAiBindings });
+            orgAiBindings: binding.staffAiBindings, windowsLink: binding.staffWindowsLink });
         } catch { tickets = undefined; log.error('AINOK2 ticket gateway binding unavailable; ticket access disabled'); }
         // The Telegram canary entry exists exactly when this gateway (its RBAC, staff map, org bindings) does.
         setTelegramHandoff(tickets ? tickets.telegramCanaryHandoff : null);
         setTelegramResultView(tickets ? tickets.telegramResultView : null);
+        if (tickets && binding.staffWindowsLink) {
+          const write = tickets.windowsTicketLink;
+          const instance = binding.sourceInstance;
+          // The authenticated host supplies the active OrgRef separately from the request.
+          windowsTicketLink = async (principal, scope, ticketId, request) => {
+            const denied = { status: 403, json: { schema_version: 1, error: 'forbidden' } };
+            try {
+              const org = parseOrgRef(scope, instance);
+              if (!request || typeof request !== 'object' || (request as any).org_id !== org.id) return denied;
+              const body = { ...request, org_id: org.id };
+              return write(principal, ticketId, body);
+            } catch { return denied; }
+          };
+        }
       }
     } catch {
       // Never log key material, adapter errors, or central credentials.
-      router = undefined; tickets = undefined; setTelegramHandoff(null); setTelegramResultView(null);
+      router = undefined; tickets = undefined; setTelegramHandoff(null); setTelegramResultView(null); windowsTicketLink = null;
       log.error('Private organization API binding unavailable; access disabled');
     }
   }
@@ -99,4 +123,5 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
     // Keep the original full path: it is part of the workload signature.
     return router(req, res, next);
   });
+  return windowsTicketLink;
 }

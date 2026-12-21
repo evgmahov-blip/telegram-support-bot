@@ -17,6 +17,8 @@ import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { refreshStaffCard } from './ticket-ui';
 import { orgBindingAllowed, parseOrgAiBindings, type OrgAiBindings } from './ainok-org-ai-bindings';
 import { MANUAL_MESSENGER, MANUAL_USER_PREFIX } from './manual-ticket-guard';
+import { currentWindowsLink, inventoryConfirms, windowsLinkRequestError, writeWindowsLink, type WindowsLinkConfig,
+  type WindowsLinkRequest } from './ainok-windows-link';
 
 /**
  * AINOK2 -> support-bot ticket operations on the one existing MongoDB ticket system.
@@ -81,6 +83,8 @@ export interface TicketGatewayConfig {
   staffPrincipals: Readonly<Record<string, string>>;
   /** Optional trusted map: organization UUID (of this sourceInstance) -> exact catalog references it may use. */
   orgAiBindings?: OrgAiBindings;
+  /** Optional PR93 Windows asset link: injected Inventory verifier; GET /context exposure only with exposeInContext. */
+  windowsLink?: WindowsLinkConfig;
 }
 
 // --- Per-organization AI resources: references into the one existing catalog, never a second catalog ---
@@ -179,6 +183,11 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
   const orgAi = parseOrgAiBindings(config.orgAiBindings, sourceInstance);
   /** Exact OrgRef (authority, sourceInstance, id) -> allowed catalog references; none without explicit configuration. */
   const aiAllowed = (org: OrgRef, b: { binding_id: unknown; binding_version: unknown }) => orgBindingAllowed(orgAi, org, b);
+  const windowsLink = config.windowsLink;
+  if (windowsLink !== undefined && (!windowsLink || typeof windowsLink.inventory?.verify !== 'function'
+    || (windowsLink.exposeInContext !== undefined && typeof windowsLink.exposeInContext !== 'boolean'))) {
+    throw new Error('invalid windows link binding');
+  }
   const store = new EngineerStore(engineerPolicy);
   const express = require('express');
   const router = express.Router();
@@ -269,6 +278,10 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     } catch { bindings = []; }
     const manage = !!ticket.assigned_to && ticket.status !== 'closed'
       && team.canManageTicket(staff, ticket.assigned_to, ticket.routing?.team_id);
+    // Opt-in only: the current link of THIS reader, re-confirmed by Inventory now; otherwise the key is absent.
+    const link = windowsLink?.exposeInContext === true && manage ? currentWindowsLink(ticket, org, staff) : null;
+    const windows = link && windowsLink && await inventoryConfirms(windowsLink.inventory, org, link.asset_id, link.installation_id)
+      ? { windows_link: link } : {};
     return {
       schema_version: 1, source: { authority: 'support-bot', instance: sourceInstance },
       ticket: { ticket_id: id, number: `#T${String(id).padStart(6, '0')}`, org_ref: org, status: ticket.status,
@@ -295,6 +308,7 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
           status: o.status ?? null, created_at: o.created_at, finished_at: o.finished_at ?? null,
           ...(o.state === 'pending' ? { recovered: !!receipt?.applied, receipt } : {}) };
       })),
+      ...windows,
     };
   }
 
@@ -416,7 +430,20 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     try {
       const a = await authorize(await authenticate(req), 'tickets.context.read');
       if (Object.keys(req.query).length || a.raw.length) deny(400, 'invalid request');
-      res.json(await context(a.staff, a.ticket, a.org, a.principal));
+      const result = await context(a.staff, a.ticket, a.org, a.principal);
+      // Inventory verification and context assembly can race with a reassignment,
+      // actor revocation or unlink. Re-read under current authority before returning a link.
+      if ('windows_link' in result && result.windows_link) {
+        const last = await authorize({ principal: a.principal, org: a.org, raw: a.raw, ticketId: a.ticket.ticketId },
+          'tickets.context.read');
+        const fresh = currentWindowsLink(last.ticket, last.org, last.staff);
+        if (last.staff !== a.staff || !fresh || !same(fresh, result.windows_link)
+          || ticketVersion(last.ticket) !== ticketVersion(a.ticket)
+          || !team.canManageTicket(last.staff, last.ticket.assigned_to!, last.ticket.routing?.team_id)) {
+          deny(409, 'ticket_changed');
+        }
+      }
+      res.json(result);
     } catch (error) { respond(res, error); }
   });
 
@@ -627,7 +654,61 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     return true;
   }
 
+  /**
+   * PR93 PL09 host primitive (no HTTP route): link/unlink ONE open, visible, manageable ticket of the request's
+   * organization to an Inventory Windows asset + installation. The trusted in-process staff application passes the
+   * principal it authenticated; rights come only from current central RBAC (existing tickets.ai_handoff.write, deep
+   * diagnostic), the bot staff registry and canManageTicket, never from the body. Link targets must be confirmed by
+   * the injected Inventory verifier for the same OrgRef. One CAS write with local audit; any doubt fails closed.
+   */
+  async function windowsTicketLink(principal: unknown, ticketId: unknown, body: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
+    try {
+      if (!windowsLink) deny(503, 'feature_disabled');
+      if (typeof principal !== 'string' || typeof ticketId !== 'number' || !Number.isSafeInteger(ticketId) || ticketId < 1) deny(403, 'forbidden');
+      const field = windowsLinkRequestError(body);
+      if (field) return { status: 400, json: { schema_version: 1, error: 'invalid_request', field } };
+      const req = body as WindowsLinkRequest;
+      let org: OrgRef;
+      try { org = parseOrgRef({ authority: 'support-bot', instance: sourceInstance, id: req.org_id }, sourceInstance); }
+      catch { return deny(400, 'invalid request'); }
+      const check = async () => {
+        const a = await authorize({ principal: principal as string, org, raw: Buffer.alloc(0), ticketId: ticketId as number },
+          'tickets.ai_handoff.write');
+        const t = a.ticket;
+        if (!['open', 'waiting_user'].includes(t.status) || !t.assigned_to
+          || !team.canManageTicket(a.staff, t.assigned_to, t.routing?.team_id)) deny(403, 'forbidden');
+        if (req.version !== ticketVersion(t) || req.ai_epoch !== (t.ai_epoch ?? 0)
+          || req.org_binding_version !== (t.organization_binding_version ?? 0)
+          || req.expected_link_revision !== (t.windows_link_revision ?? 0)) deny(409, 'ticket_changed');
+        return a;
+      };
+      let a = await check();
+      const prior = a.ticket.windows_link;
+      if (req.op === 'unlink' && !prior) deny(409, 'not_linked');
+      if (req.op === 'link') {
+        if (prior && prior.asset_id === req.asset_id && prior.installation_id === req.installation_id
+          && prior.symptom === req.symptom) deny(409, 'unchanged');
+        // Another organization's asset and an unknown one are indistinguishable.
+        if (!await inventoryConfirms(windowsLink.inventory, org, req.asset_id as string, req.installation_id as string)) {
+          deny(409, 'asset_unavailable');
+        }
+        // Inventory is a separate source: re-check current authority and the same ticket version after waiting for it.
+        const again = await check();
+        if (again.staff !== a.staff || ticketVersion(again.ticket) !== ticketVersion(a.ticket)) deny(409, 'ticket_changed');
+        a = again;
+      }
+      const changed = await writeWindowsLink(a.ticket, org, a.staff, req);
+      if (!changed) deny(409, 'ticket_changed');
+      return { status: 200, json: { schema_version: 1, op: req.op, ticket_id: ticketId,
+        link_revision: changed.windows_link_revision, linked: req.op === 'link' } };
+    } catch (error) {
+      if (error instanceof GatewayError) return { status: error.status, json: { schema_version: 1, error: error.code } };
+      return { status: 503, json: { schema_version: 1, error: 'source unavailable' } };
+    }
+  }
+
   router.use((_req: any, res: any) => fail(res, 404, 'not found'));
+  router.windowsTicketLink = windowsTicketLink;
   router.telegramCanaryHandoff = telegramCanaryHandoff;
   router.telegramResultView = telegramResultView;
   return router;

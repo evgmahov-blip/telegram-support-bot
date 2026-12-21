@@ -179,6 +179,37 @@ If the effect is absent, the engineer may start a **new** intent with a new key.
 needed. Known partial case: `close` can refuse after saving its resolution version, when the close CAS finds the
 ticket changed. The 409 is recorded and the card shows that resolution version.
 
+## Windows diagnostics for an existing ticket (PL09)
+
+A trusted staff application can opt in by providing `staffWindowsLink.inventory.verify` to the private binding.
+With this binding, `mountOrganizationRuntime` returns an in-process function scoped to this instance.
+The application supplies the authenticated staff principal, current OrgRef, numeric ticket ID and a structured request.
+This operation only associates a workstation with the ticket. It cannot run commands or contact users.
+
+The request carries the operation (`link` or `unlink`), organization UUID `org_id`, ticket `version`,
+`expected_link_revision`, `org_binding_version` and `ai_epoch`. Read the version fields from the trusted ticket
+store. An absent initial revision counts as zero. A link also requires the following fields.
+
+- `asset_id` is a positive decimal Inventory ID with up to 18 digits encoded as a string without leading zeroes.
+- `installation_id` matches `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` in full.
+- `symptom` is one of `performance`, `storage`, `printing`, `network` or `general`.
+
+Central authorization checks `tickets.ai_handoff.write` for the exact organization. The current bot staff
+member must be able to see and manage the open or waiting ticket. For a link, the verifier must return exactly
+`{org_ref, asset_id, installation_id}` for a verified Windows installation owned by that organization.
+The gateway rechecks authority after the lookup. A single conditional MongoDB update checks ticket state,
+assignment, visibility, organization, epoch, routing and revision, advances the revision and appends a local
+audit entry. Unlinking retains the revision. Reconcile any uncertain outcome against the ticket and audit before
+retrying. The previous revision cannot overwrite a committed change.
+
+Authenticated staff GET context only includes `windows_link` when `exposeInContext` is enabled, the reader
+linked the workstation, still manages the ticket, and Inventory reconfirms the mapping. The gateway rechecks
+access and the link after assembling the response. A concurrent change can reject the read. Keep exposure
+off until the consuming host supports these fields and revalidates the association before dispatch.
+No production Inventory adapter is enabled by this change.
+
+See `test/ainok-windows-link.test.ts` and the MongoDB suite in `test/mongo/ainok-ticket-gateway.mongo.test.ts`.
+
 ## Never done here
 
 No message is sent to the client: not for notes, AI drafts, resolution drafts or close. `customer_reply_draft` is
