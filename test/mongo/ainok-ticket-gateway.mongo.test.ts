@@ -525,7 +525,10 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
     const handoff = { op: 'ai_handoff', idempotency_key: randomUUID(), version: ctx.ticket.version,
       goal: 'Find why the router reboots', binding_id: 'synthetic-host', binding_version: 1 };
     const [h1, h2] = await Promise.all([call('ainok2:alice', ORG_A, id, 'actions', handoff), call('ainok2:alice', ORG_A, id, 'actions', handoff)]);
-    const ok = [h1, h2].find((r) => r.status === 200)!;
+    // A racing replay may return 200 with only a recovery receipt before the full result is recorded.
+    const okOriginals = [h1, h2].filter((r) => r.status === 200 && r.body.replayed !== true);
+    expect(okOriginals).toHaveLength(1);
+    const [ok] = okOriginals;
     // Gateway tasks skip the collector: there is none on this path, so nothing infrastructure-related is claimed.
     expect(ok.body.ai_engineer.state).toBe('summarizing');
     expect(ok.body.ai_engineer.evidence).toMatchObject({ source: 'ticket_service_only', infrastructure_checked: false });
@@ -603,7 +606,10 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
     expect((await call('ainok2:alice', ORG_A, id, 'actions', close)).status).toBe(400);
     const closeOk = { ...close, idempotency_key: randomUUID(), confirm: true };
     const [c1, c2] = await Promise.all([call('ainok2:alice', ORG_A, id, 'actions', closeOk), call('ainok2:alice', ORG_A, id, 'actions', closeOk)]);
-    const closed = [c1, c2].find((r) => r.status === 200)!;
+    // A racing replay may return 200 with only a recovery receipt before the full result is recorded.
+    const closedOriginals = [c1, c2].filter((r) => r.status === 200 && r.body.replayed !== true);
+    expect(closedOriginals).toHaveLength(1);
+    const [closed] = closedOriginals;
     expect(closed.body).toMatchObject({ ticket_id: id, number: `#T${String(id).padStart(6, '0')}`, client_notified: false });
     expect((await call('ainok2:alice', ORG_A, id, 'actions', closeOk)).body.replayed).toBe(true);
 
