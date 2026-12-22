@@ -125,6 +125,9 @@ fingerprint and the canary contract are unchanged.
     effect).
   - Telegram tasks have no `org_ref` and keep their behavior.
 
+Optional `staffOnboarding` (AINOK `staff-onboarding.json`) enables «Подключить кабинет АИНОК2» in the staff private
+chat, only while this gateway is mounted; see [WORKSPACE_ONBOARDING.md](WORKSPACE_ONBOARDING.md).
+
 A missing or invalid staff part disables only the ticket paths (503); owner-read keeps working. Nonces use the
 binding's `consumeNonce`, and authorization uses the binding's existing `centralAuthorizer` (one ACL source). The
 production module is AINOK `deploy/organization-private.cjs`. It reads the optional protected files

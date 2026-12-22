@@ -9,6 +9,7 @@ import { parseOrgRef, type OrgRef, validatePrincipalRef } from './organization-d
 import * as log from './logger';
 import { setTelegramHandoff, setTelegramResultView } from './ai-engineer-ui';
 import type { WindowsLinkConfig } from './ainok-windows-link';
+import { parseOnboardingClient, setOnboardingClient } from './workspace-onboarding';
 
 /** Server-owned dependencies, never supplied by a request or a browser. */
 export interface PrivateOrganizationRuntimeBinding {
@@ -36,6 +37,11 @@ export interface PrivateOrganizationRuntimeBinding {
    * Absent: the host primitive answers feature_disabled and GET /context is unchanged.
    */
   staffWindowsLink?: WindowsLinkConfig;
+  /**
+   * Optional staff onboarding into the Workspace cabinet (AINOK organization-private.cjs). Used only while the staff
+   * ticket gateway is mounted (same staff registry and principal map); absent or malformed: the button is hidden.
+   */
+  staffOnboarding?: unknown;
 }
 
 export type WindowsTicketLink = (principal: string, scope: OrgRef, ticketId: number, body: unknown) =>
@@ -92,6 +98,8 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
         // The Telegram canary entry exists exactly when this gateway (its RBAC, staff map, org bindings) does.
         setTelegramHandoff(tickets ? tickets.telegramCanaryHandoff : null);
         setTelegramResultView(tickets ? tickets.telegramResultView : null);
+        try { setOnboardingClient(tickets ? parseOnboardingClient(binding.staffOnboarding) : null); }
+        catch { setOnboardingClient(null); log.error('AINOK2 staff onboarding binding unavailable; onboarding disabled'); }
         if (tickets && binding.staffWindowsLink) {
           const write = tickets.windowsTicketLink;
           const instance = binding.sourceInstance;
@@ -110,6 +118,7 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
     } catch {
       // Never log key material, adapter errors, or central credentials.
       router = undefined; tickets = undefined; setTelegramHandoff(null); setTelegramResultView(null); windowsTicketLink = null;
+      setOnboardingClient(null);
       log.error('Private organization API binding unavailable; access disabled');
     }
   }
