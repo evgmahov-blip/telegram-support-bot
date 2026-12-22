@@ -32,6 +32,10 @@ export async function readEngineerRevision(scope: string, ticketId: number, task
   task.requireEngineer(task.digest(stored.payload) === stored.digest, 'archive_conflict');
   return stored.payload;
 }
+/** Read-only: true when this request id was already archived under any ticket/task/revision of the scope (spent). */
+export async function engineerRequestArchived(scope: string, requestId: string): Promise<boolean> {
+  return !!(await archiveModel().exists({ scope, request_id: requestId }));
+}
 export function knownBotSecrets(): string[] {
   const c = cache.config;
   return [c.bot_token, c.llm_api_key, c.slack_bot_token, c.discord_bot_token, c.api_token, c.mongodb_uri]
@@ -106,6 +110,18 @@ export const mongoEngineerPersistence: EngineerPersistence = {
       Object.assign(filter, admissionDraftFilter(fence.draft));
     }
     if (admission) Object.assign(filter, canaryWriteFilter(admission, ticket, next));
+    if (admission?.revision === 2 && previous?.revision === 1 && next.ticket_context) {
+      task.requireEngineer(next.org_ref?.authority === 'support-bot', 'canary_revision_ineligible');
+      Object.assign(filter, { messenger: 'manual', userid: /^MANUAL:/, linked_client_id: null, external_contact: null,
+        ai_engineer_draft: null, 'ai_engineer.revision': 1, 'ai_engineer.state': 'stale',
+        'ai_engineer.failure_code': 'authority_changed', 'ai_engineer.conclusion': null,
+        'ai_engineer.collector_receipt': null, 'ai_engineer.summarizer_receipt': null,
+        'ai_engineer.collector': null, 'ai_engineer.summarizer': null, 'ai_engineer.checks': null,
+        'ai_engineer.projection_pending': null, 'ai_engineer.execution_allowed': false,
+        'ai_engineer.continuation': null, 'ai_engineer.attempts': 1,
+        'organization_ref.id': next.org_ref.id, 'organization_ref.instance': next.org_ref.instance,
+        'organization_ref.authority': next.org_ref.authority });
+    }
     return await Supportee.findOneAndUpdate(filter, { $set: { ai_engineer: next } }, { new: true }).lean() as unknown as EngineerTicket | null;
   },
   async archive(snapshot, continuation) {
@@ -190,6 +206,14 @@ export class EngineerStore {
       task.requireEngineer(task.canaryMatches(policy, { scope: policy.scope, ticket_id: ticket.ticketId,
         request_id: ids.request_id, revision: (previous?.revision ?? 0) + 1, expected_owner: ticket.assigned_to ?? null,
         ticket_epoch: ticket.ai_epoch ?? 0, requested_by: actor, binding }), 'canary_not_admitted');
+      // Canary v2 (ticket context): revision 1 on a fresh ticket, or exactly the owner-admitted revision 2 after one
+      // expired stale v2 revision 1 that left nothing behind. Re-asserted by the CAS on previous request/version.
+      if (ticketContext) task.requireEngineer(policy.canary.admission && task.canaryRevisionTwoAllowed(previous, policy.canary.admission, this.clock()),
+        'canary_revision_ineligible');
+      if (ticketContext && policy.canary.admission?.revision === 2) {
+        task.requireEngineer(orgRef?.authority === 'support-bot' && !!previous?.org_ref
+          && task.digest(previous.org_ref) === task.digest(orgRef), 'canary_revision_ineligible');
+      }
     }
     checkAdmission(ticket, fence);
     if (previous) {

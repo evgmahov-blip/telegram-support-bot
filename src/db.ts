@@ -91,6 +91,10 @@ export interface ISupportee extends mongoose.Document {
   organization_ref?: import('./routing-contract').RoutingOrgRef | null;
   organization_owner_version?: number | null;
   organization_binding_version?: number | null;
+  // PR93 PL09 Windows asset link (src/ainok-windows-link.ts): staff-internal, never shown to Telegram, AI or client.
+  windows_link?: Record<string, unknown> | null;
+  windows_link_revision?: number;
+  windows_link_audit?: Array<Record<string, unknown>>;
 }
 
 /**
@@ -165,6 +169,10 @@ export const SupporteeSchema = new mongoose.Schema<ISupportee>({
   organization_ref: { type: mongoose.Schema.Types.Mixed, default: null },
   organization_owner_version: { type: Number, default: null },
   organization_binding_version: { type: Number, default: null },
+  // No defaults: legacy documents and every existing response keep their exact shape.
+  windows_link: { type: mongoose.Schema.Types.Mixed, default: undefined },
+  windows_link_revision: { type: Number, default: undefined },
+  windows_link_audit: { type: [mongoose.Schema.Types.Mixed], default: undefined },
 }, {
   timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
 });

@@ -8,6 +8,9 @@ const GATEWAY = '<rootDir>/test/mongo/ainok-ticket-gateway.mongo.test.ts';
 const TICKET_ORGANIZATION = '<rootDir>/test/mongo/ticket-organization.mongo.test.ts';
 const TICKET_CLIENT_LINK = '<rootDir>/test/mongo/ticket-client-link.mongo.test.ts';
 const DEFAULT_SERVICE_TEAM = '<rootDir>/test/mongo/default-service-team.mongo.test.ts';
+const TELEGRAM_HANDOFF = '<rootDir>/test/mongo/ainok-telegram-handoff.mongo.test.ts';
+const PRIVATE_RESULT = '<rootDir>/test/mongo/ainok-private-result-view.mongo.test.ts';
+const RETAINED_RESULT = '<rootDir>/test/mongo/ainok-retained-result-view.mongo.test.ts';
 const NATIVE_CONCLUSION = '<rootDir>/test/mongo/ainok-local-conclusion.mongo.test.ts';
 const paired = Boolean(process.env.AINOK_COPY && process.env.AINOK_CONCLUSION_COPY);
 // A required paired run (AINOK_E2E_REQUIRED=1) must not silently drop the native suite: fail at config load.
@@ -28,7 +31,7 @@ module.exports = {
     preset: 'ts-jest',
     testEnvironment: 'node',
     transformIgnorePatterns: ['/node_modules/'],
-    testMatch: paired ? [GATEWAY, TICKET_ORGANIZATION, TICKET_CLIENT_LINK, DEFAULT_SERVICE_TEAM, NATIVE_CONCLUSION] : [GATEWAY, TICKET_ORGANIZATION, TICKET_CLIENT_LINK, DEFAULT_SERVICE_TEAM],
+    testMatch: paired ? [GATEWAY, TICKET_ORGANIZATION, TICKET_CLIENT_LINK, DEFAULT_SERVICE_TEAM, PRIVATE_RESULT, RETAINED_RESULT, TELEGRAM_HANDOFF, NATIVE_CONCLUSION] : [GATEWAY, TICKET_ORGANIZATION, TICKET_CLIENT_LINK, DEFAULT_SERVICE_TEAM, PRIVATE_RESULT, RETAINED_RESULT, TELEGRAM_HANDOFF],
     setupFiles: ['<rootDir>/jest.setup.js'],
     globalSetup: '<rootDir>/test/mongo/global-setup.js',
     globalTeardown: '<rootDir>/test/mongo/global-teardown.js',

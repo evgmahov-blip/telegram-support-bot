@@ -8,8 +8,10 @@ import { EngineerStore, EngineerTicket, readEngineerRevision } from './ai-engine
 import { engineerPolicy } from './ai-engineer-bridge';
 import { readCatalog, requireCatalogBinding } from './ai-engineer-catalog';
 import { engineerReady } from './ai-engineer-readiness';
-import { isCommonTicket } from './ticket-visibility';
-import { refreshStaffCard } from './ticket-ui';
+import { canViewTicket, isCommonTicket } from './ticket-visibility';
+import { refreshStaffCard, isStaffPrivate } from './ticket-ui';
+import { ticketVersion } from './board-api';
+import { telegramAdmissionTag, telegramVersionTag, telegramCanaryRevisionEligible } from './ainok-ticket-gateway';
 
 export interface EngineerDraft {
   token: string; version: number; compose_version: number; mode: 'new' | 'rework';
@@ -149,6 +151,7 @@ const CALLBACK_HINT: Record<string, string> = {
   canary_rework_denied: 'Доработка в пробном режиме недоступна.',
   not_ready: 'ИИ-инженер ещё не готов. Повторите через минуту.',
   task_exists: 'Задание уже передано.',
+  canary_v2_only: 'В пробном режиме эта заявка передаётся ИИ только кнопкой v2 в личном чате с ботом.',
 };
 const STALE_ACTION = 'Откройте актуальную карточку и повторите.';
 function manualFollowUp(ticket: db.ISupportee, job: ai.EngineerTask): string {
@@ -170,6 +173,155 @@ export function engineerStatus(ticket: db.ISupportee): string {
     handed_off: 'Принято оператором', reworked: 'Возвращено на доработку', failed: 'Диагностика не завершена',
     cancelled: 'Задание отменено', stale: 'Задание устарело' };
   return `${labels[job.state]} · редакция ${job.revision}`;
+}
+// --- Canary v2 handoff from Telegram: the gateway's own in-process entry (no HTTP route), set by the runtime mount ---
+type TelegramHandoff = (telegramId: string, ticketId: number, versionTag: string)
+  => Promise<{ status: number; json: Record<string, unknown> }>;
+let telegramHandoff: TelegramHandoff | null = null;
+export function setTelegramHandoff(fn: TelegramHandoff | null): void { telegramHandoff = fn; }
+/**
+ * Only with the staff gateway mounted, in a valid canary window, on the admitted ticket: before any AI task (revision 1),
+ * or for an explicit revision-2 admission exactly after one expired stale v2 revision 1 (telegramCanaryRevisionEligible).
+ */
+export function telegramHandoffOffered(ticket: db.ISupportee): boolean {
+  const policy = engineerPolicy(), admission = policy.canary?.admission;
+  if (!telegramHandoff || !policy.canary || policy.canary.error || !admission || admission.ticket_id !== ticket.ticketId) return false;
+  try { ai.canaryWindow(policy, Date.now()); } catch { return false; }
+  return telegramCanaryRevisionEligible(ticket, admission, Date.now());
+}
+/** With the staff gateway mounted, the canary-admitted ticket belongs to the v2 handoff: no v1 start/rework/submit. */
+function v2CanaryOwns(ticketId: number): boolean {
+  return !!telegramHandoff && engineerPolicy().canary?.admission?.ticket_id === ticketId;
+}
+/**
+ * av:ask:<id> shows the fixed request for confirmation; av:go:<id>:<tag> sends it. Only in the staff member's own
+ * private chat with the bot, as the Telegram-verified sender of THIS update. Authority is decided only by the gateway;
+ * the panel and the button grant nothing by themselves. The tag binds the ticket version AND the current admission window
+ * (request id, issued_at, expires_at).
+ */
+export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): Promise<boolean> {
+  const id = Number(p[2]);
+  try {
+    ai.requireEngineer(telegramHandoff && isStaffPrivate(ctx) && typeof ctx.from?.id === 'number' && Number.isSafeInteger(ctx.from.id) && ctx.from.id > 0
+      && ctx.session?.admin && Number.isSafeInteger(id) && id > 0, 'not_authorized');
+    const who = actor(ctx);
+    if (p[1] === 'ask' && p.length === 3) {
+      const ticket = await db.getTicketById(id, null), admission = engineerPolicy().canary?.admission;
+      ai.requireEngineer(ticket && admission && telegramHandoffOffered(ticket) && admission.requested_by === who, 'canary_not_admitted');
+      await panel(ctx, `<b>ИИ-черновик (v2, пробный режим)</b> · №${id}\n${admission.revision === 2 ? 'Редакция 2. Подтверждение разрешает один новый вызов модели.\n' : ''}ИИ получит только статус заявки и последнее сообщение клиента `
+        + '(без секретов). Результат — внутренний черновик; клиенту ничего не отправляется, ответственный не меняется.',
+        [[{ text: 'Подтвердить', callback_data: `av:go:${id}:${telegramVersionTag(ticketVersion(ticket!), admission!)}` }], back(id)]);
+    } else if (p[1] === 'go' && p.length === 4 && /^[0-9a-f]{32}$/.test(p[3])) {
+      const admission = engineerPolicy().canary?.admission;
+      const expected = admission && admission.ticket_id === id && admission.requested_by === who
+        && telegramAdmissionTag(admission) === p[3].slice(0, 16) ? admission.request_id : null;
+      const r = await telegramHandoff!(who, id, p[3]);
+      const e = r.json.ai_engineer, rc = r.json.receipt as Record<string, unknown> | undefined;
+      // Concurrent-press recovery: the duplicate saw a pending ledger, and this request's own receipt proves the effect applied.
+      const recovered = r.status === 200 && e === undefined && r.json.op === 'ai_handoff' && r.json.ticket_id === id
+        && r.json.replayed === true && r.json.recovered === true && !!rc && typeof rc === 'object'
+        && rc.kind === 'ai_request' && rc.applied === true && typeof rc.request_id === 'string'
+        && rc.request_id === expected;
+      const error = String(r.json.error ?? '');
+      await panel(ctx, r.status === 200 && e && typeof e === 'object' && typeof (e as { state?: unknown }).state === 'string'
+        ? `Задание v2 передано ИИ-инженеру${r.json.replayed ? ' (повтор, без нового задания)' : ''}. Клиенту ничего не отправляется.`
+        : recovered
+          ? 'Задание v2 уже передано ИИ-инженеру (повторное нажатие, без нового задания). Проверьте статус в карточке заявки. Не повторяйте передачу.'
+        : r.status === 200 || error === 'operation_outcome_unknown'
+          ? 'Результат передачи неизвестен: задание могло быть уже передано. Проверьте статус заявки в карточке. Не повторяйте передачу.'
+        : `Не передано. ${escape(Object.prototype.hasOwnProperty.call(CALLBACK_HINT, error) ? CALLBACK_HINT[error] : `Действие недоступно или устарело. ${STALE_ACTION}`)}`, [back(id)]);
+      if (r.status === 200) await refreshStaffCard(id);
+    } else throw new ai.EngineerError('unknown_action');
+    await ctx.answerCbQuery();
+  } catch (error) {
+    const code = error instanceof ai.EngineerError ? error.code : '';
+    await ctx.answerCbQuery(CALLBACK_HINT[code] || `Действие недоступно или устарело. ${STALE_ACTION}`, true);
+  }
+  return true;
+}
+// --- Read-only view of an existing AI result from the private staff card (gateway-authorized, no actions) ---
+type ResultView = { revision: number; version: number; state: ai.EngineerState; failure_code: string | null; current: boolean;
+  /** The gateway proved a retained, completed result for this reader after the AI was switched off. */
+  historical?: boolean;
+  conclusion: ai.EngineerTask['conclusion'] };
+const RETAINED_MAX = 3000;
+/** Escaped text of at most `max` characters, cut on whole code points, never inside an HTML entity. */
+function clipEscaped(raw: string, max: number): string {
+  if (max < 1) return '';
+  const full = escape(raw);
+  if (full.length <= max) return full;
+  const suffix = '…', room = max - suffix.length;
+  let out = '';
+  for (const point of raw) {
+    const encoded = escape(point);
+    if (out.length + encoded.length > room) break;
+    out += encoded;
+  }
+  return out + suffix;
+}
+/** Retained result: summary and draft always shown (bounded); other sections only while space remains. */
+export function retainedResultText(revision: number, c: ai.Conclusion): string {
+  let out = `<b>ИИ-черновик · редакция ${revision}</b>\n\n${clipEscaped(c.summary, 900)}`
+    + `\n\n<b>Черновик ответа — клиенту не отправлен</b>\n${clipEscaped(c.customer_reply_draft, 1200)}`;
+  for (const [title, list] of [['Гипотезы', c.hypotheses], ['Неизвестно', c.unknowns], ['Рекомендации оператору', c.recommended_next_steps]] as const) {
+    const block = `<b>${title}</b>\n${clipEscaped(list.join('\n') || 'Нет', 600)}`;
+    const notice = '\n\nЧасть разделов скрыта из-за длины.';
+    if (out.length + block.length + 2 + notice.length > RETAINED_MAX) {
+      if (out.length + notice.length <= RETAINED_MAX) out += notice;
+      break;
+    }
+    out += `\n\n${block}`;
+  }
+  return out;
+}
+type TelegramResultView = (telegramId: string, ticketId: number) => Promise<ResultView>;
+let telegramResultView: TelegramResultView | null = null;
+export function setTelegramResultView(fn: TelegramResultView | null): void { telegramResultView = fn; }
+const VIEW_DENIED: Record<number, string> = {
+  403: 'просмотр разрешён только оператору, запросившему задание и по-прежнему ответственному за заявку, при действующих правах',
+  404: 'сохранённый результат недоступен',
+  409: 'данные заявки или условия доступа изменились. Откройте актуальную карточку',
+  503: 'центральная проверка прав временно недоступна — повторите позже',
+};
+/**
+ * ae:view from the staff member's own private chat. The caller (ticket-ui) has already required isStaffPrivate and
+ * ticket visibility. Text is shown only after the gateway's fresh central read authorization; otherwise only the status.
+ * Never writes, never offers handoff/rework/cancel, never treats a stale result as current.
+ */
+export async function handlePrivateResultView(ctx: Context, p: string[]): Promise<boolean> {
+  const id = Number(p[2]);
+  try {
+    ai.requireEngineer(p[1] === 'view' && p.length === 3 && String(id) === p[2] && Number.isSafeInteger(id) && id > 0 && isStaffPrivate(ctx)
+      && ctx.session?.admin && typeof ctx.from?.id === 'number' && Number.isSafeInteger(ctx.from.id) && ctx.from.id > 0, 'not_authorized');
+    const ticket = await db.getTicketById(id, null);
+    ai.requireEngineer(ticket?.ai_engineer && canViewTicket(actor(ctx), ticket), 'task_missing');
+    const status = escape(engineerStatus(ticket!));
+    let view: ResultView | null = null, reason = 'проверка прав через центральный доступ сейчас не подключена';
+    if (telegramResultView) {
+      try { view = await telegramResultView(actor(ctx), id); }
+      catch (error) { reason = VIEW_DENIED[(error as { status?: number }).status ?? 0] || VIEW_DENIED[503]; }
+    }
+    if (!view) {
+      await panel(ctx, `<b>Заключение ИИ</b> · №${id}\nСтатус: ${status}.\nТекст здесь не показан: ${escape(reason)}.\n`
+        + 'Не запускайте ИИ повторно. Если доступ не восстановился, продолжайте работу по заявке вручную.', [back(id)]);
+    } else if (view.historical && view.conclusion) {
+      // Two separate facts: the saved result can be read; the AI task itself is no longer active.
+      await panel(ctx, `📄 <b>Сохранённый результат ИИ</b> · №${id}\n`
+        + 'Черновик сохранён и доступен только для чтения.\n'
+        + 'Задание ИИ завершено. Клиенту ничего не отправлено.\n\n'
+        + retainedResultText(view.revision, view.conclusion), [back(id)]);
+    } else {
+      const head = view.current ? '' : '⚠️ <b>Только чтение: задание устарело</b> (права или настройки ИИ изменились после него). '
+        + 'Это не актуальное заключение; действия по нему недоступны.\n\n';
+      await panel(ctx, head + (view.conclusion ? conclusionText({ ...view, input: { goal: 'Внутреннее заключение', history: '', feedback: '' }, checks: null })
+        : `<b>ИИ-инженер · редакция ${view.revision}</b>\nСтатус: ${status}. Заключение не сохранено.`)
+        + '\n\nДальше: продолжайте работу по заявке вручную.', [back(id)]);
+    }
+    await ctx.answerCbQuery();
+  } catch {
+    await ctx.answerCbQuery(`Действие недоступно или устарело. ${STALE_ACTION}`, true);
+  }
+  return true;
 }
 /** In canary mode the start entry is shown only on the admitted ticket inside a valid window when ready. */
 export function engineerOffered(ticket: db.ISupportee): boolean {
@@ -260,6 +412,7 @@ export async function handleEngineerCallback(ctx: Context, p: string[]): Promise
           ...(revision < current.revision ? [{ text: 'Редакция ▶', callback_data: `ae:section:${id}:${revision + 1}:0` }] : [])], back(id),
       ].filter(r => r.length));
     } else if (action === 'start') {
+      ai.requireEngineer(!v2CanaryOwns(id), 'canary_v2_only');
       const q = ctx.callbackQuery.message;
       ai.requireEngineer(q && String(q.chat.id) === ticket.staff_card_chat_id && q.message_id === ticket.staff_card_message_id
         && (q.message_thread_id ?? null) === (ticket.staff_card_thread_id ?? null), 'card_stale');
@@ -268,7 +421,7 @@ export async function handleEngineerCallback(ctx: Context, p: string[]): Promise
       access(ctx, ticket);
       const job = ticket.ai_engineer; ai.requireEngineer(job, 'task_missing');
       ai.requireEngineer(await db.consumePendingTicketAction(id, `ae:${job.request_id}`, p[3], actor(ctx)), 'action_stale');
-      if (action === 'rework') await begin(ctx, ticket, 'rework');
+      if (action === 'rework') { ai.requireEngineer(!v2CanaryOwns(id), 'canary_v2_only'); await begin(ctx, ticket, 'rework'); }
       else {
         if (action === 'handoff') await store.handoff(id, job.request_id, actor(ctx));
         else await store.cancel(id, job.request_id, actor(ctx));
@@ -286,6 +439,7 @@ export async function handleEngineerCallback(ctx: Context, p: string[]): Promise
         await panel(ctx, 'Ввод задания отменён.', [back(id)]);
         await ctx.answerCbQuery(); return true;
       }
+      ai.requireEngineer(!v2CanaryOwns(id), 'canary_v2_only');
       const d = draftAccess(ctx, ticket, p[3], Number(p[4]));
       if (action === 'page') {
         const page = Number(p[5]); ai.requireEngineer(d.step === 'binding' && Number.isSafeInteger(page)

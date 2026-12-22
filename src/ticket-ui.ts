@@ -159,7 +159,9 @@ async function staffButtons(t: ISupportee) {
     ...(t.assigned_to ? [[t.common_visible
       ? { text: '🔒 Сделать личной', callback_data: `tc:unshare:${id}` }
       : { text: t.routing?.team_id ? 'Вернуть в очередь команды' : '🤝 Сделать общей', callback_data: `tc:share:${id}` }]] : []),
-    ...(engineerUI.engineerOffered(t) ? [[{ text: 'ИИ-инженер', callback_data: `ae:${engineerUI.engineerCanStart(t) ? 'start' : 'view'}:${id}` }]] : []),
+    // Canary with the staff gateway: the admitted ticket offers only the v2 (ticket-context) handoff, never v1.
+    ...(engineerUI.telegramHandoffOffered(t) ? [[{ text: 'ИИ-черновик v2 (пробный)', callback_data: `av:ask:${id}` }]]
+      : engineerUI.engineerOffered(t) ? [[{ text: 'ИИ-инженер', callback_data: `ae:${engineerUI.engineerCanStart(t) ? 'start' : 'view'}:${id}` }]] : []),
     ...(t.ai_engineer ? [[{ text: 'Заключение ИИ', callback_data: `ae:view:${id}` }]] : []),
     [{ text: '⬅️ Назад', callback_data: 'tm:common:0' }, STAFF_HOME],
   ]);
@@ -176,7 +178,15 @@ async function privateButtons(ticket: ISupportee): Promise<Button[][]> {
     rows.unshift([{ text: 'Передать другой команде', callback_data: `tc:teams:${ticket.ticketId}` }]);
   }
   const version = ticket.routing?.version ?? +new Date(ticket.updated_at);
-  return rows.map(row => row.map(button => ({ ...button,
+  // In the private chat only the read-only `ae:view` works; group-only AI actions would be dead buttons here.
+  let hasView = false;
+  return rows.map(row => row.filter(b => {
+    if (!b.callback_data?.startsWith('ae:')) return true;
+    if (hasView || b.callback_data !== `ae:view:${ticket.ticketId}`) return false;
+    hasView = true;
+    return true;
+  }))
+    .filter(row => row.length).map(row => row.map(button => ({ ...button,
     ...(button.callback_data?.startsWith('tc:') && !/^tc:(open|h):/.test(button.callback_data)
       ? { callback_data: `${button.callback_data}:v${version}` } : {}),
   })));
@@ -715,12 +725,21 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
   }
   if (p[0] === 'sn') return staffNameEditor.handleCallback(ctx, p);
   if (p[0] === 'ae') {
+    // Private card: read-only result view only (gateway-authorized); every other AI action stays group-only.
+    if (p[1] === 'view' && isStaffPrivate(ctx)) {
+      return engineerUI.handlePrivateResultView(ctx, p);
+    }
     if (!staffSurface(ctx)) { await ctx.answerCbQuery('Недоступно вне рабочей группы/темы.', true); return true; }
     const aiTicket = await db.getTicketById(Number(p[2]), null);
     if (!aiTicket || !visibility.isCommonTicket(aiTicket) || !visibility.canViewTicket(String(ctx.from.id), aiTicket)) {
       await ctx.answerCbQuery('ИИ-панель личной заявки недоступна в общей группе.', true); return true;
     }
     return engineerUI.handleEngineerCallback(ctx, p);
+  }
+  if (p[0] === 'av') {
+    // The canary v2 handoff acts only from the staff member's own private chat with the bot.
+    if (!isStaffPrivate(ctx)) { await ctx.answerCbQuery('Доступно только в личном чате сотрудника с ботом.', true); return true; }
+    return engineerUI.handleTelegramHandoffCallback(ctx, p);
   }
   if (p[0] === 'rs') {
     if (!staffSurface(ctx) && !isStaffPrivate(ctx)) { await ctx.answerCbQuery('Недоступно вне рабочей группы/темы.', true); return true; }

@@ -39,7 +39,7 @@ import * as team from '../../src/team';
 import * as ai from '../../src/ai-engineer';
 import http from 'http';
 import { spawn } from 'child_process';
-import { mountOrganizationRuntime } from '../../src/organization-runtime';
+import { type WindowsTicketLink, mountOrganizationRuntime } from '../../src/organization-runtime';
 import { executeBridge, bridgeDependencies } from '../../src/ai-engineer-bridge';
 import { initializeEngineerIndexes } from '../../src/ai-engineer-store';
 import { EngineerWorker } from '../../src/ai-engineer-worker';
@@ -60,7 +60,18 @@ const membership: Record<string, string[]> = { 'ainok2:alice': [ORG_A], 'ainok2:
 const deniedPermissions: Record<string, string[]> = { 'ainok2:dave': ['tickets.close.write', 'tickets.ai_handoff.write'] };
 const nonces = new Set<string>();
 const authorizerCalls: Array<{ principal_ref: string; permission: string }> = [];
+let mountedWrite: WindowsTicketLink | null;
+let windowBarrier: (() => Promise<void>) | undefined;
+/** Every scoped Inventory call: the unchanged #74 request and the separate trusted context. */
+const inventoryCalls: Array<{ request: any; context: any }> = [];
 (globalThis as any).__ainokTestBinding = {
+  staffWindowsLink: { exposeInContext: true, inventory: {
+    interface_version: 'pl09.inventory_verifier.principal_operation.v1',
+    verify: async (target: any, context: any) => {
+      inventoryCalls.push({ request: structuredClone(target), context: structuredClone(context) });
+      await windowBarrier?.();
+      return target.installation_id === 'wrong-org' ? { ...target, org_ref: orgRef(ORG_B) } : target;
+    } } },
   sourceInstance: INSTANCE, audience: OWNER.audience, keys: { [OWNER.keyId]: OWNER.key }, allowedKeyIds: [OWNER.keyId],
   cursorSecret: 'c'.repeat(48),
   staffWorkload: { audience: AUDIENCE, keys: { [KEY_ID]: KEY }, allowedKeyIds: [KEY_ID] },
@@ -136,7 +147,7 @@ beforeAll(async () => {
   const express = require('express');
   const app = express();
   app.disable('x-powered-by');
-  mountOrganizationRuntime(app, (cache.config as any).organization_private_runtime_module, db.Supportee);
+  mountedWrite = mountOrganizationRuntime(app, (cache.config as any).organization_private_runtime_module, db.Supportee);
   socketPath = path.join(process.env.AINOK_IT_DIR!, 'api.sock');
   server = app.listen(socketPath);
   await new Promise<void>((resolve) => server.listening ? resolve() : server.once('listening', () => resolve()));
@@ -514,7 +525,10 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
     const handoff = { op: 'ai_handoff', idempotency_key: randomUUID(), version: ctx.ticket.version,
       goal: 'Find why the router reboots', binding_id: 'synthetic-host', binding_version: 1 };
     const [h1, h2] = await Promise.all([call('ainok2:alice', ORG_A, id, 'actions', handoff), call('ainok2:alice', ORG_A, id, 'actions', handoff)]);
-    const ok = [h1, h2].find((r) => r.status === 200)!;
+    // A racing replay may return 200 with only a recovery receipt before the full result is recorded.
+    const okOriginals = [h1, h2].filter((r) => r.status === 200 && r.body.replayed !== true);
+    expect(okOriginals).toHaveLength(1);
+    const [ok] = okOriginals;
     // Gateway tasks skip the collector: there is none on this path, so nothing infrastructure-related is claimed.
     expect(ok.body.ai_engineer.state).toBe('summarizing');
     expect(ok.body.ai_engineer.evidence).toMatchObject({ source: 'ticket_service_only', infrastructure_checked: false });
@@ -592,7 +606,10 @@ describe('AI engineer handoff, draft and close through the real bridge', () => {
     expect((await call('ainok2:alice', ORG_A, id, 'actions', close)).status).toBe(400);
     const closeOk = { ...close, idempotency_key: randomUUID(), confirm: true };
     const [c1, c2] = await Promise.all([call('ainok2:alice', ORG_A, id, 'actions', closeOk), call('ainok2:alice', ORG_A, id, 'actions', closeOk)]);
-    const closed = [c1, c2].find((r) => r.status === 200)!;
+    // A racing replay may return 200 with only a recovery receipt before the full result is recorded.
+    const closedOriginals = [c1, c2].filter((r) => r.status === 200 && r.body.replayed !== true);
+    expect(closedOriginals).toHaveLength(1);
+    const [closed] = closedOriginals;
     expect(closed.body).toMatchObject({ ticket_id: id, number: `#T${String(id).padStart(6, '0')}`, client_notified: false });
     expect((await call('ainok2:alice', ORG_A, id, 'actions', closeOk)).body.replayed).toBe(true);
 
@@ -758,5 +775,57 @@ if (process.env.AINOK_E2E_REQUIRED === '1' && !process.env.AINOK_COPY) {
     expect(out.foreign).toBe(403);
     expect(await db.InternalNote.countDocuments({ ticketId: id, text: 'e2e internal note' })).toBe(1);
     expect(sent).toEqual([]);
+  });
+});
+
+describe('PR93 authenticated workstation association', () => {
+  test('verified link, stale request, unlink and re-link, auth recheck while reading', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const actor = 'ainok2:alice';
+    const write = (p: string, ticket: number, body: unknown) => mountedWrite!(p, orgRef(ORG_A) as any, ticket, body);
+    const make = async (revision: number) => ({
+      op: 'link', org_id: ORG_A, version: ticketVersion((await db.getTicketById(id, null))!),
+      expected_link_revision: revision, org_binding_version: 0, ai_epoch: 0,
+      asset_id: '157', installation_id: 'win:acme-1', symptom: 'network',
+    });
+    const first = await make(0);
+    inventoryCalls.length = 0;
+    expect((await mountedWrite!(actor, orgRef(ORG_B) as any, id, first)).status).toBe(403);
+    expect((await mountedWrite!(actor, { ...orgRef(ORG_A), instance: 'other' } as any, id, first)).status).toBe(403);
+    expect((await write('ainok2:carol', id, first)).status).not.toBe(200);
+    expect((await write(actor, id, { ...first, asset_id: '001' })).status).toBe(400);
+    // dave is an org A member without tickets.ai_handoff.write: refused before any Inventory call.
+    expect((await write('ainok2:dave', id, first)).status).toBe(403);
+    expect(inventoryCalls).toEqual([]);
+    expect((await write(actor, id, { ...first, installation_id: 'wrong-org' })).status).toBe(409);
+    const race = await Promise.all([write(actor, id, first), write(actor, id, first)]);
+    expect(race.map(r => r.status).sort()).toEqual([200, 409]);
+    // Link path: the #74 request is unchanged; the principal admitted by authorize() and 'link' travel separately.
+    const linkRequest = { org_ref: orgRef(ORG_A), asset_id: '157', installation_id: 'win:acme-1' };
+    const linkContext = { principal_ref: actor, operation: 'link' };
+    // The race loser may be refused before or after its Inventory call: one or two calls, all identical.
+    expect([1, 2]).toContain(inventoryCalls.length - 1);
+    for (const c of inventoryCalls.slice(1)) expect(c).toEqual({ request: linkRequest, context: linkContext });
+    expect(inventoryCalls[0]).toEqual({ request: { ...linkRequest, installation_id: 'wrong-org' }, context: linkContext });
+    inventoryCalls.length = 0;
+    expect((await context(actor, ORG_A, id)).windows_link).toEqual({ asset_id: '157', installation_id: 'win:acme-1',
+      symptom: 'network', link_revision: 1, org_binding_version: 0, ai_epoch: 0 });
+    // Read path: same request shape, operation 'read', principal from the signed and authorized reader.
+    expect(inventoryCalls).toEqual([{ request: linkRequest, context: { principal_ref: actor, operation: 'read' } }]);
+    const {asset_id, installation_id, symptom, ...base} = await make(1);
+    expect((await write(actor, id, { ...base, op: 'unlink' })).status).toBe(200);
+    expect(await context(actor, ORG_A, id)).not.toHaveProperty('windows_link');
+    expect((await write(actor, id, await make(2))).status).toBe(200);
+    expect((await context(actor, ORG_A, id)).windows_link.link_revision).toBe(3);
+    const row = (await db.getTicketById(id, null))!;
+    expect(row.windows_link_audit).toHaveLength(3);
+    windowBarrier = async () => { await db.Supportee.updateOne({ticketId:id}, { $inc: {ai_epoch:1} }); };
+    try {
+      const result = await call(actor, ORG_A, id, 'context');
+      expect(result.status).toBe(409);
+      expect(result.body).not.toHaveProperty('windows_link');
+    } finally { windowBarrier = undefined; }
+    expect(await context(actor, ORG_A, id)).not.toHaveProperty('windows_link');
+    expect(sent).toHaveLength(0);
   });
 });

@@ -36,14 +36,14 @@ mongo_status=0 ainok_status=0 pins_status=0 staff_status=0
 from spikes.runtime import workspace_support as ws
 ws.verify_pins(Path(sys.argv[1]))' "$tree") || pins_status=$?
 # Real staff-permission extension test against that tree; counts are recorded, skips are failures.
-(cd "$ainok" && AINOC_1174_TREE="$tree" PYTHONPATH=src python3 -B -c 'import json, sys, unittest
+(cd "$ainok" && AINOC_1174_TREE="$tree" PYTHONPATH=src:tests python3 -B -c 'import json, sys, unittest
 suite = unittest.defaultTestLoader.loadTestsFromName("tests.test_workspace_support_staff_permissions")
 r = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
 failed = len(r.failures) + len(r.errors) + len(r.unexpectedSuccesses)
 json.dump({"total": r.testsRun, "passed": r.testsRun - failed - len(r.skipped) - len(r.expectedFailures),
   "failed": failed, "skipped": len(r.skipped) + len(r.expectedFailures)}, open(sys.argv[1], "w"))
 sys.exit(0 if r.wasSuccessful() and not r.skipped and not r.expectedFailures and r.testsRun > 0 else 1)' "$log.staff.json") || staff_status=$?
-# Both Mongo suites (jest.mongo.config.js selects the native one only when both copies are set); no skips allowed.
+# All paired Mongo suites (jest.mongo.config.js selects the native one only when both copies are set); no skips allowed.
 (cd "$bot" && AINOK_COPY="$ainok" AINOK_CONCLUSION_COPY="$ainok" AINOK_E2E_REQUIRED=1 \
   npm run --silent test:mongo -- --json --outputFile="$log.json") || mongo_status=$?
 (cd "$ainok" && SUPPORT_BOT_COPY="$bot" PYTHONPATH=src python3 -m unittest \
@@ -60,7 +60,17 @@ const perSuite = Object.fromEntries(r.testResults.map((t) => [require("path").re
   passed: count(t, "passed"), failed: count(t, "failed"), skipped: count(t, "pending") + count(t, "skipped") + count(t, "todo"),
   total: t.assertionResults.length, status: t.status }]));
 const suites = r.testResults.map((t) => require("path").relative(bot, t.name)).sort();
-const expected = ["test/mongo/ainok-local-conclusion.mongo.test.ts", "test/mongo/ainok-ticket-gateway.mongo.test.ts"];
+// Independent manifest of the paired suites. A missing file or an empty suite still fails acceptance.
+const expected = [
+  "test/mongo/ainok-local-conclusion.mongo.test.ts",
+  "test/mongo/ainok-private-result-view.mongo.test.ts",
+  "test/mongo/ainok-retained-result-view.mongo.test.ts",
+  "test/mongo/ainok-telegram-handoff.mongo.test.ts",
+  "test/mongo/ainok-ticket-gateway.mongo.test.ts",
+  "test/mongo/default-service-team.mongo.test.ts",
+  "test/mongo/ticket-client-link.mongo.test.ts",
+  "test/mongo/ticket-organization.mongo.test.ts",
+].sort();
 const receipt = { schema: "ainok-support-cross-repo-e2e-v1", bot_sha: botSha, ainok_sha: ainokSha, contract_vector_sha256: vector,
   mongo: { suites, per_suite: perSuite, passed: r.numPassedTests, failed: r.numFailedTests, skipped: r.numPendingTests,
     total: r.numTotalTests },
