@@ -36,7 +36,7 @@ mongo_status=0 ainok_status=0 pins_status=0 staff_status=0
 from spikes.runtime import workspace_support as ws
 ws.verify_pins(Path(sys.argv[1]))' "$tree") || pins_status=$?
 # Real staff-permission extension test against that tree; counts are recorded, skips are failures.
-(cd "$ainok" && AINOC_1174_TREE="$tree" PYTHONPATH=src python3 -B -c 'import json, sys, unittest
+(cd "$ainok" && AINOC_1174_TREE="$tree" PYTHONPATH=src:tests python3 -B -c 'import json, sys, unittest
 suite = unittest.defaultTestLoader.loadTestsFromName("tests.test_workspace_support_staff_permissions")
 r = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
 failed = len(r.failures) + len(r.errors) + len(r.unexpectedSuccesses)
