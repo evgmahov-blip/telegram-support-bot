@@ -424,4 +424,59 @@ describe('Telegram-authenticated canary v2 handoff', () => {
     expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(opsBefore);
     expect(sent.filter((m) => !m.to.startsWith('-100'))).toEqual([]);
   });
+
+  // Synthetic: the effect applied (ticket version moved) but the ledger record was left pending (lost finalize).
+  async function appliedButPending() {
+    const id = await manualTicket(ORG_A); const admission = admit(id, STAFF.sam);
+    const tag = await tagOf(id);
+    expect((await handoff(STAFF.sam, id, tag)).status).toBe(200);
+    const rec = await AinokTicketOperation.findOne({ ticket_id: id }).lean() as any;
+    await AinokTicketOperation.updateOne({ _id: rec._id }, { $set: { state: 'pending' }, $unset: { status: 1, result: 1, finished_at: 1 } });
+    expect(await tagOf(id)).not.toBe(tag);                                    // the applied effect moved the version
+    return { id, admission, tag, ledgerId: rec._id, first: await job(id) };
+  }
+  const nothingNew = async (id: number, ledgerId: string, first: unknown) => {
+    expect(await job(id)).toEqual(first);                                     // no second task
+    const ops = await AinokTicketOperation.find({ ticket_id: id }).lean();
+    expect(ops.map((o: any) => [o._id, o.state])).toEqual([[ledgerId, 'pending']]);   // no second ledger, no write
+  };
+
+  test('prior pending after an applied version change: outcome unknown with ledger id, never a stale refusal or a second task', async () => {
+    const { id, tag, ledgerId, first } = await appliedButPending();
+    for (let i = 0; i < 2; i++) {
+      const r = await handoff(STAFF.sam, id, tag);
+      expect(r).toEqual({ status: 409, json: { schema_version: 1, error: 'operation_outcome_unknown', ledger_id: ledgerId } });
+    }
+    await nothingNew(id, ledgerId, first);
+    expect(sent.filter((m) => !m.to.startsWith('-100'))).toEqual([]);
+  });
+
+  test('prior pending: a button of another admission window is still refused as stale', async () => {
+    const { id, admission, tag, ledgerId, first } = await appliedButPending();
+    await expect(handoff(STAFF.sam, id, '0'.repeat(32))).rejects.toThrow('Заявка изменилась');
+    // Renewed window of the same request id: the old window's button never discloses or acts.
+    admit(id, STAFF.sam, { request_id: admission.request_id, issued_at: Date.now() - 500, expires_at: Date.now() + 2_000_000 });
+    await expect(handoff(STAFF.sam, id, tag)).rejects.toThrow('Заявка изменилась');
+    await nothingNew(id, ledgerId, first);
+  });
+
+  test('prior record of another scope (org/ticket/actor/request) is refused as a collision; matching terminal replay kept', async () => {
+    const { id, tag, ledgerId, first } = await appliedButPending();
+    const original = await AinokTicketOperation.findById(ledgerId).lean() as any;
+    for (const patch of [{ org_id: ORG_B }, { ticket_id: id + 100000 }, { principal_ref: 'ainok2:alice' }, { receipt_key: randomUUID() },
+      { op: 'note' }]) {
+      for (const state of ['pending', 'done']) {
+        await AinokTicketOperation.updateOne({ _id: ledgerId }, { $set: { ...patch, state, status: 200, result: { leaked: true } } });
+        const err = await handoff(STAFF.sam, id, tag).then(() => null, (e: any) => e);
+        expect(err).toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+        expect(JSON.stringify(err)).not.toMatch(/leaked|ledger_id/);
+        await AinokTicketOperation.replaceOne({ _id: ledgerId }, original);
+      }
+    }
+    // Same scope, terminal: the recorded result is replayed unchanged.
+    await AinokTicketOperation.updateOne({ _id: ledgerId }, { $set: { state: 'done', status: 200, result: { schema_version: 1, ok: 'synthetic' } } });
+    expect(await handoff(STAFF.sam, id, tag)).toEqual({ status: 200, json: { schema_version: 1, ok: 'synthetic', replayed: true } });
+    expect(await job(id)).toEqual(first);
+    expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(1);
+  });
 });

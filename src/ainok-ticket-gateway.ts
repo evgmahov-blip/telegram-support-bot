@@ -495,7 +495,14 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
     if (a.staff !== telegramId || !telegramCanaryTicketEligible(a.ticket)) deny(403, 'forbidden');
     const key = derivedUuid('ainok-telegram-handoff', admission.request_id);
     // A repeated press of THIS admission's button after the recorded result replays it (the handoff moved the version).
-    const prior = await AinokTicketOperation.findById(digest([a.principal, key])).lean();
+    const ledger_id = digest([a.principal, key]);
+    const prior = await AinokTicketOperation.findById(ledger_id).lean();
+    // Before disclosing anything, the stored record must be THIS operation: same actor, organization, ticket, op and
+    // admission request. Anything else is a collision and is refused without detail.
+    if (prior && (prior._id !== ledger_id || prior.principal_ref !== a.principal || prior.org_id !== a.org.id
+      || prior.ticket_id !== ticketId || prior.op !== 'ai_handoff' || prior.receipt_key !== admission.request_id)) {
+      return deny(409, 'idempotency_key_conflict');
+    }
     if (prior && prior.state !== 'pending') return { status: prior.status || 200, json: { ...(prior.result as object), replayed: true } };
     // Revision 2 (explicit new owner admission after an expired stale first v2): only the exact successor shape, same
     // OrgRef, never a request id that any ledger record or archived revision already spent. Revision 1 is unchanged.
@@ -507,6 +514,11 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
         || !previousOrg || digest(previousOrg) !== digest(org)) deny(409, 'canary_revision_ineligible');
       if (await AinokTicketOperation.exists({ receipt_key: admission.request_id, _id: { $ne: digest([a.principal, key]) } })
         || await engineerRequestArchived(engineerPolicy().scope, admission.request_id)) deny(409, 'canary_request_spent');
+    }
+    // A pending record of this same operation means the effect may already have moved the ticket version: report the
+    // outcome as unknown (no receipt, no retry, no write) instead of a stale-version refusal; never re-enter perform().
+    if (prior && prior.state === 'pending') {
+      return { status: 409, json: { schema_version: 1, error: 'operation_outcome_unknown', ledger_id } };
     }
     // The confirmation button names the ticket version and admission it was shown for: anything else is stale.
     const version = ticketVersion(a.ticket);

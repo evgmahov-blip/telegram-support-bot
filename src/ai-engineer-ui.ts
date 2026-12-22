@@ -216,6 +216,8 @@ export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): 
       const e = r.json.ai_engineer as { state?: string } | undefined;
       await panel(ctx, r.status === 200 && e
         ? `Задание v2 передано ИИ-инженеру${r.json.replayed ? ' (повтор, без нового задания)' : ''}. Клиенту ничего не отправляется.`
+        : r.json.error === 'operation_outcome_unknown'
+          ? 'Результат передачи неизвестен: задание могло быть уже передано. Проверьте статус заявки в карточке. Не повторяйте передачу.'
         : `Не передано: ${escape(CALLBACK_HINT[String(r.json.error)] || r.json.error || r.status)}`, [back(id)]);
       if (r.status === 200) await refreshStaffCard(id);
     } else throw new ai.EngineerError('unknown_action');
