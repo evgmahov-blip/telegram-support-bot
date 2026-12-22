@@ -4,6 +4,7 @@ import * as visibility from './ticket-visibility';
 import * as ui from './ticket-ui';
 import { Context } from './interfaces';
 import { isManualTicket } from './manual-ticket-guard';
+import * as ticketOrganization from './ticket-organization';
 
 const validId = (id: string) => /^[a-f0-9]{24}$/i.test(id || '');
 /** A profile is discoverable only through tickets the actor can currently read. */
@@ -57,6 +58,7 @@ export async function showClients(ctx: Context, actor: string, page: number,
     : 'Нет доступных профилей.') + '\n' + hint, rows.filter(r => r.length));
 }
 
+const TICKET_ORG_ACTIONS = ['ov', 'ol', 'op', 'oo'];
 function canBind(actor: string, t: db.ISupportee) {
   return visibility.canViewTicket(actor, t) && team.canPerformAction(actor, 'reply')
     && (team.canManageTicket(actor, t.assigned_to, t.routing?.team_id) || (!t.assigned_to && t.created_by === actor && isManualTicket(t)));
@@ -71,14 +73,18 @@ export async function handleCallback(ctx: Context, p: string[]): Promise<boolean
   if (!t || !visibility.canViewTicket(actor, t)) {
     await ctx.answerCbQuery('Заявка недоступна.', true); return true;
   }
+  const ticketOrg = TICKET_ORG_ACTIONS.includes(p[1]);
   if (!privateSurface) {
     const sent = await visibility.sendToStaffPrivate(actor, 'Продолжить работу со связью заявки № ' + id + ' в личном чате.', {
       reply_markup: { inline_keyboard: [[{ text: 'Открыть заявку', callback_data: `tc:open:${id}` },
-        { text: p[1] === 'org' ? 'Проверка организации профиля' : 'Привязать клиента', callback_data: p[1] === 'org' ? `cl:org:${id}` : `cl:list:${id}:0` }]] },
+        ticketOrg ? { text: 'Организация заявки', callback_data: `cl:ov:${id}` }
+          : { text: p[1] === 'org' ? 'Проверка организации профиля' : 'Привязать клиента', callback_data: p[1] === 'org' ? `cl:org:${id}` : `cl:list:${id}:0` }]] },
     });
     await ctx.answerCbQuery(sent ? 'Продолжите в личном чате с ботом.' : visibility.PRIVATE_UNAVAILABLE, true);
     return true;
   }
+  // Ticket organization binding: its own authority (manage_team) and CAS, independent of the client link.
+  if (ticketOrg) return ticketOrganization.handleCallback(ctx, p, t);
   if (p[1] === 'org') {
     await ui.answer(ctx, 'Связь заявки с клиентом не подтверждает принадлежность профиля организации. Проверку доверенного контакта и подтверждение выполняет администратор.',
       [...(team.canPerformAction(actor, 'manage_team') ? [[{ text: 'Проверка профилей организаций', callback_data: 'cfg:bindings' }]] : []), [ui.STAFF_HOME]]);
