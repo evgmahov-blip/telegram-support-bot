@@ -1,5 +1,5 @@
 import cache from './cache';
-import { quickWork, summary, validContact, WorkError, Intake } from './engineer-work';
+import { quickWork, summary, validContact, WorkError, Intake, manualDefaultRouting, announceTeamQueue } from './engineer-work';
 import * as db from './db';
 import * as team from './team';
 import * as middleware from './middleware';
@@ -240,9 +240,10 @@ export async function handleDraftCallback(ctx: Context, p: string[]): Promise<bo
       || (claimed.linked_client_id && !await ticketClient.accessibleClient(actor, claimed.linked_client_id))) {
       await ctx.answerCbQuery('Права изменились. Создание не выполнено.', true); return true;
     }
-    const { ticket } = await db.createManualTicket(t, { source: claimed.source, client: claimed.client, contact: claimed.contact, description: claimed.description, createdBy: actor, linkedClientId: claimed.linked_client_id });
+    const { ticket, created } = await db.createManualTicket(t, { source: claimed.source, client: claimed.client, contact: claimed.contact, description: claimed.description, createdBy: actor, linkedClientId: claimed.linked_client_id, routing: manualDefaultRouting() });
     await db.completeManualDraft(t, ticket.ticketId); await ticketUi.refreshStaffCard(ticket.ticketId);
-    await ticketUi.answer(ctx, `Ручная заявка № ${ticket.ticketId} создана в общей очереди. Нажмите «К заявке» → «Взять», чтобы она попала в «Мои в работе». Клиенту ничего не отправлялось.`, [[{ text: '⬅️ К заявке', callback_data: `tc:open:${ticket.ticketId}` }, ticketUi.STAFF_HOME]]);
+    const teamName = ticket.routing?.team_id ? (created ? await announceTeamQueue(ticket).catch(() => ticket.routing!.team_id!) : ticket.routing.team_id) : null;
+    await ticketUi.answer(ctx, `Ручная заявка № ${ticket.ticketId} создана в ${teamName ? `очереди команды «${teamName}»` : 'общей очереди'}. Нажмите «К заявке» → «Взять», чтобы она попала в «Мои в работе». Клиенту ничего не отправлялось.`, [[{ text: '⬅️ К заявке', callback_data: `tc:open:${ticket.ticketId}` }, ticketUi.STAFF_HOME]]);
     await ctx.answerCbQuery('Готово.'); return true;
   }
   let saved: any = null;

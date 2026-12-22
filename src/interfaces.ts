@@ -319,7 +319,9 @@ export class Config {
   canned_responses: CannedResponse[] = [];
   escalation_rules: EscalationRule[] = [];
   auto_close_after_days: number = 0;
-  routing?: { acceptance_minutes: number; reminder_before_minutes: number | null };
+  routing?: { acceptance_minutes: number; reminder_before_minutes: number | null;
+    /** Opt-in: service_teams[].id for new tickets that have no verified route. Unset = common queue (previous behaviour). */
+    default_service_team_id?: string | null };
   // Staff chat topic (forum thread) the bot is confined to (#183)
   staffchat_thread_id: number | null = null;
   // Open a new ticket for every incoming message (#172)

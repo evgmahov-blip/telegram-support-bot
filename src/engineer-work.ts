@@ -4,7 +4,8 @@ import * as team from './team';
 import * as visibility from './ticket-visibility';
 import * as routing from './ticket-routing';
 import { closeTicketLifecycle } from './ticket-state';
-import { isManualTicket } from './manual-ticket-guard';
+import { isManualTicket, MANUAL_MESSENGER } from './manual-ticket-guard';
+import { serviceTeams } from './service-teams';
 import { accessibleClient } from './ticket-client-binding';
 import { refreshStaffCard } from './ticket-ui';
 import { staffDisplayName } from './staff-names';
@@ -113,6 +114,21 @@ export async function notifyOwner(t: db.ISupportee) {
   return 'Назначено: ' + staffDisplayName(owner) + (sent ? '' : '. Доставка уведомления не подтверждена.');
 }
 
+/** Opt-in default service team for an unowned manual ticket; null keeps the common queue. */
+export function manualDefaultRouting() {
+  return routing.defaultServiceTeamRouting(MANUAL_MESSENGER);
+}
+/** A team-queued ticket has no shared group card: audit and notify the team privately, like a team transfer. */
+export async function announceTeamQueue(ticket: db.ISupportee): Promise<string | null> {
+  const teamId = ticket.routing?.team_id;
+  if (!teamId) return null;
+  await routing.flushRoutingAudit(ticket);
+  await visibility.notifyTicketStaff(ticket, 'В очередь команды поступила заявка № ' + ticket.ticketId, {
+    reply_markup: { inline_keyboard: [[{ text: 'Открыть заявку', callback_data: 'tc:open:' + ticket.ticketId }]] },
+  });
+  return serviceTeams().find(t => t.id === teamId)?.name ?? teamId;
+}
+
 export type Intake = {
   text: string;
   mode: 'mine' | 'done' | 'give' | 'new';
@@ -151,11 +167,19 @@ export async function quickWork(actor: string, request: string, input: Intake) {
     linkedClientId: clientId || null,
     initialOwner: owner,
     digest,
+    routing: owner ? null : manualDefaultRouting(),
   });
   const id = ticket.ticketId;
   if (created && owner)
     db.recordAnalyticsEventBestEffort(mode === 'give' ? 'ticket.transferred' : 'ticket.taken', id, actor, { owner });
   let message = created ? (owner ? 'В работе.' : 'В очереди.') : 'Уже записана. Проверьте текущий статус.';
+  if (created && !owner && ticket.routing?.team_id) {
+    try {
+      message = 'В очереди команды «' + (await announceTeamQueue(ticket)) + '».';
+    } catch {
+      message = 'В очереди команды. Уведомление команды не подтверждено.';
+    }
+  }
   if (
     mode === 'done' &&
     ticket.status === 'open' &&
