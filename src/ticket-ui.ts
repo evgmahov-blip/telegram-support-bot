@@ -22,6 +22,8 @@ import { staffDisplayName } from './staff-names';
 import { isManualTicket, MANUAL_SOURCE_LABELS } from './manual-ticket-guard';
 import { randomUUID } from 'crypto';
 import * as engineerUI from './ai-engineer-ui';
+import * as workspaceOnboarding from './workspace-onboarding';
+import * as workspaceOnboardingUi from './workspace-onboarding-telegram';
 import * as visibility from './ticket-visibility';
 import * as clientOrganization from './client-organization';
 import * as routingAdmin from './routing-admin-ui';
@@ -536,6 +538,8 @@ async function staffList(ctx: Context, view: db.StaffListView, page: number) {
   if (privateSurface || toPrivate) {
     rows.push([{ text: '👁 Пример Rich HTML', callback_data: 'tm:richdemo:0' }]);
     rows.push([{ text: '📂 Все активные', callback_data: 'tm:active:0' }, { text: '✅ Закрытые', callback_data: 'tm:closed:0' }]);
+    // Own private chat only: the staff member connects their own Workspace cabinet (no rights are granted here).
+    if (privateSurface && workspaceOnboarding.onboardingOffered() && team.canPerformAction(actor, 'reply')) rows.push([workspaceOnboardingUi.BUTTON]);
     if (privateSurface && team.canPerformAction(actor, 'manage_team')) rows.push([{ text: 'Разработка', callback_data: 'dev:home' }]);
     if (team.canPerformAction(actor, 'manage_team')) rows.push([{ text: '👥 Инженеры', callback_data: 'sn:list:0' }], [{ text: '⚙️ Настройки', callback_data: 'cfg:home' }]);
   }
@@ -713,6 +717,7 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
       else await ctx.answerCbQuery();
     }
     if (p[1] === 'home') {
+      workspaceOnboarding.cancelOnboarding(String(ctx.from.id));
       await Promise.all([manualIntake.cancelActiveForHome(ctx), staffNameEditor.cancelForHome(ctx), resolutionCase.cancelForHome(ctx)]);
       if (privateStaff) await showStaffPrivateHome(ctx); else await showStaffHome(ctx);
     }
@@ -735,6 +740,11 @@ export async function handleCallback(ctx: Context): Promise<boolean> {
       await ctx.answerCbQuery('ИИ-панель личной заявки недоступна в общей группе.', true); return true;
     }
     return engineerUI.handleEngineerCallback(ctx, p);
+  }
+  if (p[0] === 'wo') {
+    // Workspace cabinet onboarding: only the staff member's own private chat; re-checked on every step.
+    if (!isStaffPrivate(ctx)) { await ctx.answerCbQuery('Доступно только в личном чате сотрудника с ботом.', true); return true; }
+    return workspaceOnboardingUi.handleCallback(ctx, p);
   }
   if (p[0] === 'av') {
     // The canary v2 handoff acts only from the staff member's own private chat with the bot.

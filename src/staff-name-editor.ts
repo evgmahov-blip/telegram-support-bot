@@ -8,6 +8,7 @@ import { Context, Messenger, StaffMemberConfig } from './interfaces';
 import { randomUUID } from 'crypto';
 import { readTeamSettings, saveTeamMember, undoTeamChange } from './team-settings';
 import { staffDisplayName } from './staff-names';
+import * as workspaceOnboarding from './workspace-onboarding';
 
 const PAGE = 6;
 const INTENT_MS = 15 * 60 * 1000;
@@ -189,6 +190,14 @@ async function handleConnectionInput(ctx: Context): Promise<boolean> {
     [{ text: 'Подтвердить подключение', callback_data: `sn:join:${pending.token}` }], [ticketUi.STAFF_HOME],
   ]); return true;
 }
+/**
+ * The single acknowledgment after a durable team change. Persistence already happened, so an ack failure (e.g. an
+ * expired callback) is logged and must not reach handleCallback's catch, which would falsely say "not confirmed".
+ */
+async function savedAck(ctx: Context, text: string, alert?: true): Promise<boolean> {
+  await (alert ? ctx.answerCbQuery(text, true) : ctx.answerCbQuery(text)).catch(err => log.error('Team saved, acknowledgment failed:', err));
+  return true;
+}
 async function handleAccess(ctx: Context, p: string[]): Promise<boolean> {
   const actor = String(ctx.from.id), action = p[1];
   const s = await readTeamSettings(actor);
@@ -210,13 +219,13 @@ async function handleAccess(ctx: Context, p: string[]): Promise<boolean> {
     await saveTeamMember(actor, pending.etag, pending.member, true);
     connections.delete(connectionKey(ctx));
     await showMember(ctx, pending.member.telegram_id, 0).catch(err => log.error('Team saved, screen refresh failed:', err));
-    await ctx.answerCbQuery('Сохранено.');
+    return savedAck(ctx, 'Сохранено.');
   } else if (action === 'undo' || action === 'undoapply') {
     if (action === 'undoapply') {
       await undoTeamChange(actor, p[2]);
       await ticketUi.answer(ctx, 'Откат сохранён в истории.', [[ticketUi.STAFF_HOME]])
         .catch(err => log.error('Team rollback saved, screen refresh failed:', err));
-      await ctx.answerCbQuery('Откат сохранён.');
+      return savedAck(ctx, 'Откат сохранён.');
     } else {
       const last = s.history.at(-1); if (!last) throw new Error('team_no_history');
       await ticketUi.answer(ctx, `Вернуть предыдущее состояние сотрудника ${ticketUi.e(last.after.name)}? Откат проходит те же проверки прав и назначений.`, [
@@ -235,8 +244,12 @@ async function handleAccess(ctx: Context, p: string[]): Promise<boolean> {
       const next = { ...m, ...(['on','off'].includes(p[3]) ? { active: p[3] === 'on' } : { role: p[3] as any, active: m.active !== false }) };
       if (action === 'apply') {
         await saveTeamMember(actor, s.etag, next);
+        // A disabled engineer also loses what the bot linked in the Workspace cabinet. Unconfirmed: said so, not retried.
+        const cabinet = m.active !== false && next.active === false ? await workspaceOnboarding.revokeForStaff(m.telegram_id) : null;
         await showMember(ctx, m.telegram_id, 0).catch(err => log.error('Team saved, screen refresh failed:', err));
-        await ctx.answerCbQuery('Сохранено.');
+        return cabinet === 'unknown'
+          ? savedAck(ctx, 'Сохранено. Отключение кабинета АИНОК2 не подтверждено: сообщите оператору Workspace.', true)
+          : savedAck(ctx, 'Сохранено.');
       } else {
         await ticketUi.answer(ctx, `Подтвердите: ${ticketUi.e(staffDisplayName(m.telegram_id))} → ${ticketUi.e(roleLabel[next.role])}, ${next.active ? 'включён' : 'отключён'}.\nПеред отключением передайте все активные назначения и предложения.`, [
           [{ text: 'Сохранить', callback_data: `sn:apply:${m.telegram_id}:${p[3]}:${s.etag}` }], [ticketUi.STAFF_HOME],

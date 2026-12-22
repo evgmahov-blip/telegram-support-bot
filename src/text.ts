@@ -1,4 +1,5 @@
 import { serviceMenuInput } from './service-team-menu';
+import { awaitingInput } from './workspace-onboarding';
 import * as db from './db';
 import cache from './cache';
 import * as staff from './staff';
@@ -34,6 +35,12 @@ const shouldReplyWithCategoryKeyboard = (ctx: Context): boolean => {
 async function handlePrivateInput(ctx: Context): Promise<boolean> {
   if (ctx.chat?.type !== 'private' || !ctx.message) return false;
   if (await serviceMenuInput(ctx)) return true;
+  // An armed cabinet onboarding step consumes the address/code before any staff or ticket handling sees it.
+  if (awaitingInput(String(ctx.from?.id))) {
+    // Loaded only while a step is armed, so the ordinary text path keeps its dependencies.
+    const ui = require('./workspace-onboarding-telegram') as typeof import('./workspace-onboarding-telegram');
+    if (await ui.handleTextInput(ctx)) return true;
+  }
   if (team.getStaffRole(String(ctx.from?.id))) {
     await staff.chat(ctx);
     return true;

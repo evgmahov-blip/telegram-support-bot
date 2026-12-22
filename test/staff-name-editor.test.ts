@@ -177,6 +177,28 @@ describe('engineer access controls', () => {
       expect(saveMember).toHaveBeenCalledTimes(1);
     } finally { cache.staffMembers.delete('9877'); }
   });
+  it('acknowledges a saved change exactly once, truthful about the cabinet revoke on disable', async () => {
+    const onboarding = require('../src/workspace-onboarding');
+    const revoke = jest.fn();
+    onboarding.setOnboardingClient({ interface_version: onboarding.ONBOARDING_INTERFACE, org_id: 'org', workspace_url: 'https://ws.invalid/',
+      status: jest.fn(), request: jest.fn(), verify: jest.fn(), revoke });
+    try {
+      const ok = { status: 200, state: 'revoked', org_ref: { id: 'org', authority: 'support-bot' } };
+      revoke.mockResolvedValueOnce(ok);
+      let ctx = dm(); await handleCallback(ctx, ['sn','apply','2','off','a'.repeat(24)]);
+      expect(saveMember).toHaveBeenCalledWith('1', 'a'.repeat(24), expect.objectContaining({ telegram_id: '2', active: false }));
+      expect(revoke).toHaveBeenCalledWith('2', 'staff_removed');
+      expect((ctx.answerCbQuery as jest.Mock).mock.calls).toEqual([['Сохранено.']]);
+      revoke.mockRejectedValueOnce(new Error('down'));
+      ctx = dm(); await handleCallback(ctx, ['sn','apply','2','off','a'.repeat(24)]);
+      expect((ctx.answerCbQuery as jest.Mock).mock.calls).toEqual([[expect.stringContaining('не подтверждено'), true]]);
+      // Role change on an active member never revokes; an expired callback must not turn the saved result into a failure.
+      revoke.mockClear(); ctx = dm(); (ctx.answerCbQuery as jest.Mock).mockRejectedValueOnce(new Error('query is too old'));
+      await expect(handleCallback(ctx, ['sn','apply','2','supervisor','a'.repeat(24)])).resolves.toBe(true);
+      expect(revoke).not.toHaveBeenCalled();
+      expect((ctx.answerCbQuery as jest.Mock).mock.calls).toEqual([['Сохранено.']]);
+    } finally { onboarding.setOnboardingClient(null); }
+  });
   it('rejects an outdated access confirmation without persistence', async () => {
     const ctx = dm();
     await handleCallback(ctx, ['sn','apply','2','supervisor','b'.repeat(24)]);
