@@ -18,7 +18,8 @@
         "dev": "NODE_ENV=development ts-node-dev ./src/index.ts",
         "prod": "NODE_ENV=production node ./build/index.js",
         "build": "npm run tsc",
-        "test": "NODE_ENV=test jest --detectOpenHandles --forceExit --runInBand"
+        "test": "NODE_ENV=test jest --detectOpenHandles --forceExit --runInBand",
+        "test:mongo": "NODE_ENV=test jest --detectOpenHandles --forceExit --runInBand --config jest.mongo.config.js"
     },
     "engines": {
         "node": ">=24.0.0"

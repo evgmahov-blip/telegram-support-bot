@@ -9,3 +9,5 @@
 !deploy/**
 !Dockerfile
 !.gitignore
+!.github/workflows/most-core-ci.yml
+!scripts/docker-validation.cjs

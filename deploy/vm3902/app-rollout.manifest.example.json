@@ -1,0 +1,33 @@
+{
+  "schema": "most-support-bot-app-rollout-v1",
+  "working_directory": "/srv/example/most-support-bot",
+  "project": "most-support-bot",
+  "service": "supportbot",
+  "compose_global_args": [
+    "--project-name", "most-support-bot",
+    "--file", "deploy/vm3902/compose.yaml",
+    "--file", "/srv/example/overlays/runtime.compose.yaml",
+    "--file", "deploy/vm3902/compose.development.yaml",
+    "--file", "/srv/example/overlays/gateway.compose.yaml",
+    "--file", "deploy/vm3902/compose.board.yaml",
+    "--file", "/srv/example/overlays/workspace.compose.yaml"
+  ],
+  "up_args": ["up", "--no-build", "--no-deps", "--abort-on-container-failure"],
+  "stop_args": ["stop"],
+  "environment": {
+    "SUPPORT_DEV_AOR_SECRET_PATH": "/srv/example/development/credential",
+    "SUPPORT_DEV_AOR_ORIGIN": "https://dev.example.invalid:18443",
+    "SUPPORT_BOARD_ORIGIN": "https://board.example.invalid"
+  },
+  "current_image": {"ref": "most-support-bot:example-current", "id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+  "candidate_image": {"ref": "most-support-bot:example-candidate", "id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                      "source_revision": "0000000000000000000000000000000000000000"},
+  "mounts": [
+    {"type": "bind", "source": "/srv/example/most-support-bot/deploy/vm3902/persistent-config", "target": "/bot/config", "read_only": false},
+    {"type": "bind", "source": "/srv/example/workspace/organization-private.cjs", "target": "/bot/build/organization-private.cjs", "read_only": true},
+    {"type": "bind", "source": "/srv/example/workspace/runtime", "target": "/run/secrets/workspace", "read_only": true},
+    {"type": "bind", "source": "/srv/example/workspace/nonce", "target": "/var/lib/support-workspace", "read_only": false},
+    {"type": "bind", "source": "/srv/example/development/credential", "target": "/run/secrets/support_development", "read_only": true},
+    {"type": "bind", "source": "/srv/example/development/server.crt", "target": "/run/support-development/server.crt", "read_only": true}
+  ]
+}

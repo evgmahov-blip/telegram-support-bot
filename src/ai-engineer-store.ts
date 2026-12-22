@@ -1,9 +1,11 @@
 import mongoose from 'mongoose';
+import type { OrgRef } from './organization-domain';
 import { randomUUID } from 'crypto';
 import { Supportee } from './db';
 import * as db from './db';
+import cache from './cache';
 import * as task from './ai-engineer';
-import type { EngineerTask, EngineerPolicy, TicketAuthority, Binding, TaskInput } from './ai-engineer';
+import type { EngineerTask, EngineerPolicy, TicketAuthority, Binding, TaskInput, TicketContext } from './ai-engineer';
 
 export interface EngineerTicket extends TicketAuthority { ai_engineer?: EngineerTask | null }
 
@@ -29,6 +31,24 @@ export async function readEngineerRevision(scope: string, ticketId: number, task
   if (!stored) return null;
   task.requireEngineer(task.digest(stored.payload) === stored.digest, 'archive_conflict');
   return stored.payload;
+}
+export function knownBotSecrets(): string[] {
+  const c = cache.config;
+  return [c.bot_token, c.llm_api_key, c.slack_bot_token, c.discord_bot_token, c.api_token, c.mongodb_uri]
+    .filter((v): v is string => typeof v === 'string' && v.length >= 8);
+}
+/**
+ * Allowlisted, read-only ticket-service snapshot for a gateway handoff: the ticket status and the latest client
+ * message (redacted, bounded). Nothing else of the ticket (ids, names, staff, notes, metadata) is read into it.
+ */
+export async function captureTicketContext(ticket: Pick<TicketAuthority, 'ticketId' | 'status'>,
+  secrets: string[] = knownBotSecrets()): Promise<Omit<TicketContext, 'captured_at'>> {
+  task.requireEngineer(task.ACTIVE_TICKETS.includes(ticket.status as typeof task.ACTIVE_TICKETS[number]), 'not_authorized');
+  const last = await db.getLastClientMessage(ticket.ticketId);
+  const at = last ? new Date(last.at).getTime() : NaN;
+  return { schema: task.TICKET_CONTEXT_SCHEMA, source: 'support-ticket-service', untrusted_content: true,
+    infrastructure_checked: false, ticket_status: ticket.status as TicketContext['ticket_status'],
+    last_client_message: last && Number.isSafeInteger(at) && at > 0 ? { at, text: task.ticketContextText(last.text, secrets) } : null };
 }
 export interface AdmissionFence {
   owner: string | null; epoch: number; base_request: string | null;
@@ -140,7 +160,8 @@ export class EngineerStore {
     return updated.ai_engineer;
   }
   async submit(ticketId: number, actor: string, binding: Binding, input: TaskInput,
-    ids?: { task_id: string; request_id: string }, fence?: AdmissionFence): Promise<EngineerTask> {
+    ids?: { task_id: string; request_id: string }, fence?: AdmissionFence, orgRef?: OrgRef,
+    ticketContext?: Omit<TicketContext, 'captured_at'>): Promise<EngineerTask> {
     const ticket = await this.read(ticketId); this.access(ticket, actor);
     const previous = ticket.ai_engineer ?? null;
     const policy = this.policy();
@@ -148,7 +169,9 @@ export class EngineerStore {
       if (task.current(previous, ticket, policy)) {
         task.requireEngineer(previous.requested_by === actor
           && previous.input_digest === task.digest(task.snapshotInput(input.goal, input.history, input.feedback))
-          && task.digest(previous.binding) === task.digest(binding), 'request_conflict');
+          && task.digest(previous.binding) === task.digest(binding)
+          && task.digest(previous.org_ref ?? null) === task.digest(orgRef ?? null)
+          && !!previous.ticket_context === !!ticketContext, 'request_conflict');
         return previous;
       }
       // A stale immutable request is never reusable. In canary mode, report a changed
@@ -178,7 +201,8 @@ export class EngineerStore {
       await this.persistence.archive(task.archiveSnapshot(previous), previous.continuation);
     }
     const nextIds = ids ?? (previous ? { task_id: previous.task_id, request_id: randomUUID() } : undefined);
-    const next = task.createTask(ticket, this.policy(), actor, binding, input, this.clock(), nextIds, (previous?.revision ?? 0) + 1);
+    const next = task.createTask(ticket, this.policy(), actor, binding, input, this.clock(), nextIds, (previous?.revision ?? 0) + 1,
+      orgRef, ticketContext);
     return this.commit(ticket, previous, next, fence, true);
   }
   private async active(ticketId: number, requestId: string): Promise<{ ticket: EngineerTicket; job: EngineerTask }> {
@@ -276,8 +300,10 @@ export class EngineerStore {
     const intent = job.continuation; this.access(ticket, intent.actor_id);
     task.requireEngineer(!this.policy().canary, 'canary_rework_denied');
     await this.persistence.archive(task.archiveSnapshot(job), job.continuation);
+    // A gateway task keeps its organization and takes a fresh pinned ticket context for the new revision.
+    const context = job.ticket_context ? await captureTicketContext(ticket) : undefined;
     const next = task.createTask(ticket, this.policy(), intent.actor_id, job.binding, intent.input, this.clock(),
-      { task_id: job.task_id, request_id: intent.request_id }, intent.revision);
+      { task_id: job.task_id, request_id: intent.request_id }, intent.revision, job.org_ref, context);
     return this.commit(ticket, job, next, undefined, true);
   }
 }

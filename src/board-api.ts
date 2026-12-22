@@ -17,13 +17,14 @@ import { boardOrigin, principal, redeem, staffRef } from './board-access';
 import { boardPage, boardScript, boardStyle } from './board-view';
 
 type Ticket = db.ISupportee;
-const stamp = (t: Ticket) =>
+const stamp = (t: Ticket) => ticketVersion(t);
+export const ticketVersion = (t: Ticket) =>
   [+new Date(t.updated_at), t.routing?.version ?? '-', t.status, staffRef(t.assigned_to || '')].join('.');
 const staff = () => [...cache.staffMembers.keys()].filter((id) => team.canPerformAction(id, 'take'));
 function manages(actor: string, t: Ticket) {
   return t.status !== 'closed' && !!t.assigned_to && team.canManageTicket(actor, t.assigned_to, t.routing?.team_id);
 }
-function colleagues(actor: string, t?: Ticket) {
+export function colleagues(actor: string, t?: Ticket) {
   return staff()
     .filter(
       (id) => id !== (t?.assigned_to || actor) && (!t?.routing?.team_id || memberTeams(id).includes(t.routing.team_id)),
