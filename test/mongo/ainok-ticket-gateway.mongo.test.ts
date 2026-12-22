@@ -828,4 +828,73 @@ describe('PR93 authenticated workstation association', () => {
     expect(await context(actor, ORG_A, id)).not.toHaveProperty('windows_link');
     expect(sent).toHaveLength(0);
   });
+
+  test('stale link after ai_epoch change stays hidden; identical explicit re-link is re-verified, audited, then unchanged', async () => {
+    const id = await seedTicket(ORG_A, STAFF.alice, 'synthetic');
+    const actor = 'ainok2:alice';
+    const write = (p: string, body: unknown) => mountedWrite!(p, orgRef(ORG_A) as any, id, body);
+    const make = async (revision: number, ai_epoch: number) => ({
+      op: 'link', org_id: ORG_A, version: ticketVersion((await db.getTicketById(id, null))!),
+      expected_link_revision: revision, org_binding_version: 0, ai_epoch,
+      asset_id: '157', installation_id: 'win:acme-1', symptom: 'network',
+    });
+    const linkRequest = { org_ref: orgRef(ORG_A), asset_id: '157', installation_id: 'win:acme-1' };
+    const linkContext = { principal_ref: actor, operation: 'link' };
+    expect((await write(actor, await make(0, 0))).status).toBe(200);
+    expect((await context(actor, ORG_A, id)).windows_link.link_revision).toBe(1);
+    // Captured before the epoch advance: becomes a stale request.
+    const old = await make(1, 0);
+
+    await db.Supportee.updateOne({ ticketId: id }, { $inc: { ai_epoch: 1 } });
+    const staleRow = (await db.getTicketById(id, null))!;
+    expect(staleRow.windows_link).toBeTruthy(); // raw link still stored ...
+    expect(await context(actor, ORG_A, id)).not.toHaveProperty('windows_link'); // ... but never exposed
+
+    // Old request (previous ai_epoch) is rejected without Inventory or mutation.
+    inventoryCalls.length = 0;
+    expect((await write(actor, old)).status).toBe(409);
+    expect(inventoryCalls).toEqual([]);
+    expect((await db.getTicketById(id, null))!.windows_link_revision).toBe(1);
+
+    // Permissions still apply to the fresh re-link, before any Inventory call.
+    const fresh = await make(1, 1);
+    expect((await write('ainok2:dave', fresh)).status).toBe(403);
+    expect((await mountedWrite!(actor, orgRef(ORG_B) as any, id, fresh)).status).toBe(403);
+    expect(inventoryCalls).toEqual([]);
+
+    // Identical explicit re-link under the current epoch: not "unchanged" against the hidden stale link.
+    expect((await write(actor, fresh)).status).toBe(200);
+    expect(inventoryCalls).toEqual([{ request: linkRequest, context: linkContext }]);
+    inventoryCalls.length = 0;
+    expect((await context(actor, ORG_A, id)).windows_link).toEqual({ asset_id: '157', installation_id: 'win:acme-1',
+      symptom: 'network', link_revision: 2, org_binding_version: 0, ai_epoch: 1 });
+    const relinked = (await db.getTicketById(id, null))!;
+    expect(relinked.windows_link_revision).toBe(2);
+    expect(relinked.windows_link_audit).toHaveLength(2);
+
+    // Duplicate of the now-current link: unchanged, no Inventory call, no mutation.
+    inventoryCalls.length = 0;
+    expect((await write(actor, await make(2, 1))).status).toBe(409);
+    expect(inventoryCalls).toEqual([]);
+    const after = (await db.getTicketById(id, null))!;
+    expect(after.windows_link_revision).toBe(2);
+    expect(after.windows_link_audit).toHaveLength(2);
+    expect(after.updated_at).toEqual(relinked.updated_at);
+
+    // Unlink still works on the current link; then also on a stale (hidden) one, via raw existence.
+    const { asset_id, installation_id, symptom, ...base } = await make(2, 1);
+    expect((await write(actor, { ...base, op: 'unlink' })).status).toBe(200);
+    expect(await context(actor, ORG_A, id)).not.toHaveProperty('windows_link');
+    expect((await write(actor, await make(3, 1))).status).toBe(200);
+    await db.Supportee.updateOne({ ticketId: id }, { $inc: { ai_epoch: 1 } });
+    expect(await context(actor, ORG_A, id)).not.toHaveProperty('windows_link');
+    const { asset_id: _a, installation_id: _i, symptom: _s, ...staleBase } = await make(4, 2);
+    expect((await write(actor, { ...staleBase, op: 'unlink' })).status).toBe(200);
+    const final = (await db.getTicketById(id, null))!;
+    expect(final.windows_link ?? null).toBeNull();
+    expect(final.windows_link_revision).toBe(5);
+    expect(final.windows_link_audit).toHaveLength(5);
+    expect(await context(actor, ORG_A, id)).not.toHaveProperty('windows_link');
+    expect(sent).toHaveLength(0);
+  });
 });

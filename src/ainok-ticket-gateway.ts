@@ -694,11 +694,18 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
         return a;
       };
       let a = await check();
+      // Unlink acts on the raw stored link (a stale, hidden link can still be removed). "Unchanged" on link compares
+      // only against the link that is currently valid and visible: a stale link (e.g. after an ai_epoch change) must
+      // not block an explicit fresh re-link, which then passes every check below like any other link.
       const prior = a.ticket.windows_link;
       if (req.op === 'unlink' && !prior) deny(409, 'not_linked');
+      const sameAsCurrent = (t: typeof a.ticket, staff: typeof a.staff) => {
+        const current = currentWindowsLink(t, org, staff);
+        return !!current && current.asset_id === req.asset_id && current.installation_id === req.installation_id
+          && current.symptom === req.symptom;
+      };
       if (req.op === 'link') {
-        if (prior && prior.asset_id === req.asset_id && prior.installation_id === req.installation_id
-          && prior.symptom === req.symptom) deny(409, 'unchanged');
+        if (sameAsCurrent(a.ticket, a.staff)) deny(409, 'unchanged');
         // Another organization's asset and an unknown one are indistinguishable. Inventory is asked for the principal
         // that authorize() admitted just now (never the body, never a Telegram ID), operation 'link'.
         if (!await inventoryConfirms(windowsLink.inventory, org, req.asset_id as string, req.installation_id as string,
@@ -708,6 +715,7 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
         // Inventory is a separate source: re-check current authority and the same ticket version after waiting for it.
         const again = await check();
         if (again.staff !== a.staff || ticketVersion(again.ticket) !== ticketVersion(a.ticket)) deny(409, 'ticket_changed');
+        if (sameAsCurrent(again.ticket, again.staff)) deny(409, 'unchanged');
         a = again;
       }
       const changed = await writeWindowsLink(a.ticket, org, a.staff, req);
