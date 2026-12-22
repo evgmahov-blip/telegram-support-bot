@@ -23,12 +23,13 @@ jest.mock('../../src/cache', () => {
 });
 const sent: Array<{ to: string; text: string }> = [];
 const panels: any[] = [];
+const panelTexts: string[] = [];
 jest.mock('../../src/middleware', () => {
   const actual = jest.requireActual('../../src/middleware');
   const stub: Record<string, unknown> = {};
   for (const k of Object.keys(actual)) stub[k] = typeof actual[k] === 'function' ? jest.fn(async () => null) : actual[k];
   stub.sendMessage = jest.fn(async (to: string, _m: string, text: string) => { sent.push({ to: String(to), text }); return null; });
-  stub.reply = async (_ctx: unknown, _text: string, extra: any) => { panels.push(extra); return null; };   // staff panels only
+  stub.reply = async (_ctx: unknown, text: string, extra: any) => { panels.push(extra); panelTexts.push(text); return null; };   // staff panels only
   return stub;
 });
 
@@ -478,5 +479,73 @@ describe('Telegram-authenticated canary v2 handoff', () => {
     expect(await handoff(STAFF.sam, id, tag)).toEqual({ status: 200, json: { schema_version: 1, ok: 'synthetic', replayed: true } });
     expect(await job(id)).toEqual(first);
     expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(1);
+  });
+
+  // Concurrent presses: the duplicate may get perform()'s applied-receipt recovery (200, no ai_engineer). The panel must
+  // say truthfully that the task is already handed off, never "Не передано: 200"; anything ambiguous is "unknown".
+  test('dispatcher: recovered/ambiguous/unknown/rejected results render truthful Russian status, one call, no internals', async () => {
+    const id = await manualTicket(ORG_A); const admission = admit(id, STAFF.sam);
+    const calls: unknown[][] = [];
+    let next: () => Promise<{ status: number; json: Record<string, unknown> }> = async () => ({ status: 500, json: {} });
+    engineerUI.setTelegramHandoff(async (...args) => { calls.push(args); return next(); });
+    const ctx = (answers: unknown[][]) => ({ from: { id: Number(STAFF.sam) }, session: { admin: true },
+      chat: { id: Number(STAFF.sam), type: 'private' }, callbackQuery: { data: '', message: { chat: { id: Number(STAFF.sam) }, message_id: 1 } },
+      messenger: 'telegram', answerCbQuery: async (...a: unknown[]) => { answers.push(a); } }) as any;
+    let tag = await tagOf(id, admission);
+    const render = async (status: number, json: Record<string, unknown>) => {
+      next = async () => ({ status, json }); calls.length = 0; panelTexts.length = 0;
+      const answers: unknown[][] = [];
+      await engineerUI.handleTelegramHandoffCallback(ctx(answers), ['av', 'go', String(id), tag]);
+      expect(calls).toEqual([[STAFF.sam, id, tag]]);                           // exactly one gateway call, never a retry
+      expect(answers).toEqual([[]]);
+      expect(panelTexts).toHaveLength(1);
+      const text = panelTexts[0];
+      expect(text).not.toMatch(/\b(200|409|500|503)\b|operation_outcome_unknown|ai_request|ledger|request_id|internal_code|constructor|undefined|null/);
+      expect(text).not.toContain(admission.request_id);
+      expect(text).not.toMatch(/заключени|готов/i);                            // never claims a model completion
+      return text;
+    };
+    const UNKNOWN = 'Результат передачи неизвестен: задание могло быть уже передано. Проверьте статус заявки в карточке. Не повторяйте передачу.';
+    const receipt = { kind: 'ai_request', applied: true, request_id: admission.request_id };
+    const recovered = { schema_version: 1, op: 'ai_handoff', ticket_id: id, ledger_id: 'ledger-xyz', replayed: true, recovered: true, receipt };
+    try {
+      // Exact applied recovery: already handed off, do not retry.
+      const ok = await render(200, recovered);
+      expect(ok).toBe('Задание v2 уже передано ИИ-инженеру (повторное нажатие, без нового задания). Проверьте статус в карточке заявки. Не повторяйте передачу.');
+      expect(ok).not.toMatch(/Не передано/);
+      tag = await tagOf(id, { ...admission, issued_at: admission.issued_at - 1 });
+      expect(await render(200, recovered)).toBe(UNKNOWN);
+      tag = await tagOf(id, admission);
+      // Ambiguous or malformed 200 without a task: unknown, check status, no retry.
+      for (const json of [{}, { ai_engineer: {} }, { ...recovered, ticket_id: id + 1 }, { ...recovered, op: "note" }, { replayed: true }, { ...recovered, recovered: false }, { ...recovered, replayed: false },
+        { ...recovered, receipt: undefined }, { ...recovered, receipt: { ...receipt, applied: false } },
+        { ...recovered, receipt: { ...receipt, kind: 'internal_note' } }, { ...recovered, receipt: { ...receipt, request_id: randomUUID() } },
+        { ...recovered, receipt: 'applied' }, { ...recovered, ai_engineer: 'x' }]) {
+        expect(await render(200, json)).toBe(UNKNOWN);
+      }
+      // Unknown outcome from the gateway (pending ledger without receipt / transient): same advice, no ledger id shown.
+      expect(await render(409, { schema_version: 1, error: 'operation_outcome_unknown', ledger_id: 'ledger-xyz' })).toBe(UNKNOWN);
+      expect(await render(503, { schema_version: 1, error: 'operation_outcome_unknown' })).toBe(UNKNOWN);
+      // Rejections: never the raw code or status.
+      for (const [status, json] of [[409, { error: 'internal_code' }], [500, {}], [400, { error: 'constructor' }], [503, { error: null }]] as const) {
+        expect(await render(status, json as Record<string, unknown>)).toBe('Не передано. Действие недоступно или устарело. Откройте актуальную карточку и повторите.');
+      }
+      // Normal success and replay unchanged.
+      expect(await render(200, { ai_engineer: { state: 'summarizing' } })).toBe('Задание v2 передано ИИ-инженеру. Клиенту ничего не отправляется.');
+      expect(await render(200, { ai_engineer: { state: 'summarizing' }, replayed: true }))
+        .toBe('Задание v2 передано ИИ-инженеру (повтор, без нового задания). Клиенту ничего не отправляется.');
+      // A thrown gateway denial keeps the generic alert and renders no panel.
+      next = async () => { throw Object.assign(new Error('forbidden'), { code: 'forbidden', status: 403 }); };
+      panelTexts.length = 0; const answers: unknown[][] = [];
+      await engineerUI.handleTelegramHandoffCallback(ctx(answers), ['av', 'go', String(id), tag]);
+      expect(answers).toEqual([['Действие недоступно или устарело. Откройте актуальную карточку и повторите.', true]]);
+      expect(panelTexts).toEqual([]);
+      expect(await job(id)).toBeFalsy();
+      expect(await AinokTicketOperation.countDocuments({ ticket_id: id })).toBe(0);
+      expect(sent.filter((m) => !m.to.startsWith('-100'))).toEqual([]);
+    } finally {
+      engineerUI.setTelegramHandoff(handoffFn);
+      config.ai_engineer_mode = undefined; config.ai_engineer_canary_admission = undefined;
+    }
   });
 });

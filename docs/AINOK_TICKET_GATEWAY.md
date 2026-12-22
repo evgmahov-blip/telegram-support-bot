@@ -199,7 +199,7 @@ member must be able to see and manage the open or waiting ticket. For a link, th
 `{org_ref, asset_id, installation_id}` for a verified Windows installation owned by that organization.
 The gateway rechecks authority after the lookup. A single conditional MongoDB update checks ticket state,
 assignment, visibility, organization, epoch, routing and revision, advances the revision and appends a local
-audit entry. Unlinking retains the revision. Reconcile any uncertain outcome against the ticket and audit before
+audit entry. Unlinking also advances the revision. Reconcile any uncertain outcome against the ticket and audit before
 retrying. The previous revision cannot overwrite a committed change.
 
 Authenticated staff GET context only includes `windows_link` when `exposeInContext` is enabled, the reader

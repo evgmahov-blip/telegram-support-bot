@@ -11,7 +11,7 @@ import { engineerReady } from './ai-engineer-readiness';
 import { canViewTicket, isCommonTicket } from './ticket-visibility';
 import { refreshStaffCard, isStaffPrivate } from './ticket-ui';
 import { ticketVersion } from './board-api';
-import { telegramVersionTag, telegramCanaryRevisionEligible } from './ainok-ticket-gateway';
+import { telegramAdmissionTag, telegramVersionTag, telegramCanaryRevisionEligible } from './ainok-ticket-gateway';
 
 export interface EngineerDraft {
   token: string; version: number; compose_version: number; mode: 'new' | 'rework';
@@ -212,13 +212,24 @@ export async function handleTelegramHandoffCallback(ctx: Context, p: string[]): 
         + '(без секретов). Результат — внутренний черновик; клиенту ничего не отправляется, ответственный не меняется.',
         [[{ text: 'Подтвердить', callback_data: `av:go:${id}:${telegramVersionTag(ticketVersion(ticket!), admission!)}` }], back(id)]);
     } else if (p[1] === 'go' && p.length === 4 && /^[0-9a-f]{32}$/.test(p[3])) {
+      const admission = engineerPolicy().canary?.admission;
+      const expected = admission && admission.ticket_id === id && admission.requested_by === who
+        && telegramAdmissionTag(admission) === p[3].slice(0, 16) ? admission.request_id : null;
       const r = await telegramHandoff!(who, id, p[3]);
-      const e = r.json.ai_engineer as { state?: string } | undefined;
-      await panel(ctx, r.status === 200 && e
+      const e = r.json.ai_engineer, rc = r.json.receipt as Record<string, unknown> | undefined;
+      // Concurrent-press recovery: the duplicate saw a pending ledger, and this request's own receipt proves the effect applied.
+      const recovered = r.status === 200 && e === undefined && r.json.op === 'ai_handoff' && r.json.ticket_id === id
+        && r.json.replayed === true && r.json.recovered === true && !!rc && typeof rc === 'object'
+        && rc.kind === 'ai_request' && rc.applied === true && typeof rc.request_id === 'string'
+        && rc.request_id === expected;
+      const error = String(r.json.error ?? '');
+      await panel(ctx, r.status === 200 && e && typeof e === 'object' && typeof (e as { state?: unknown }).state === 'string'
         ? `Задание v2 передано ИИ-инженеру${r.json.replayed ? ' (повтор, без нового задания)' : ''}. Клиенту ничего не отправляется.`
-        : r.json.error === 'operation_outcome_unknown'
+        : recovered
+          ? 'Задание v2 уже передано ИИ-инженеру (повторное нажатие, без нового задания). Проверьте статус в карточке заявки. Не повторяйте передачу.'
+        : r.status === 200 || error === 'operation_outcome_unknown'
           ? 'Результат передачи неизвестен: задание могло быть уже передано. Проверьте статус заявки в карточке. Не повторяйте передачу.'
-        : `Не передано: ${escape(CALLBACK_HINT[String(r.json.error)] || r.json.error || r.status)}`, [back(id)]);
+        : `Не передано. ${escape(Object.prototype.hasOwnProperty.call(CALLBACK_HINT, error) ? CALLBACK_HINT[error] : `Действие недоступно или устарело. ${STALE_ACTION}`)}`, [back(id)]);
       if (r.status === 200) await refreshStaffCard(id);
     } else throw new ai.EngineerError('unknown_action');
     await ctx.answerCbQuery();
