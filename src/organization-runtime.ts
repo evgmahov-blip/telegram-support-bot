@@ -5,6 +5,7 @@ import { createOrganizationModel } from './organization-model';
 import { createMongooseOrganizationRepository } from './organization-repository';
 import { createOrganizationReadRouter, type CentralAuthorizer } from './organization-router';
 import { createAinokTicketRouter, PATH as TICKET_PATH, type OrgAiBindings } from './ainok-ticket-gateway';
+import { createOrganizationRegistrationRouter, PATH as REGISTRATION_PATH } from './organization-registration-router';
 import { parseOrgRef, type OrgRef, validatePrincipalRef } from './organization-domain';
 import * as log from './logger';
 import { setTelegramHandoff, setTelegramResultView } from './ai-engineer-ui';
@@ -42,6 +43,12 @@ export interface PrivateOrganizationRuntimeBinding {
    * ticket gateway is mounted (same staff registry and principal map); absent or malformed: the button is hidden.
    */
   staffOnboarding?: unknown;
+  /**
+   * Optional Workspace «Добавить клиента» channel (src/organization-registration-router.ts), off unless present.
+   * Its own audience and key ids/material, distinct from owner-read, cursor and staff: no other credential can
+   * sign a registration and this key signs nothing else.
+   */
+  orgRegister?: { audience: string; keys: Readonly<Record<string, Buffer | string>>; allowedKeyIds: readonly string[] };
 }
 
 export type WindowsTicketLink = (principal: string, scope: OrgRef, ticketId: number, body: unknown) =>
@@ -66,10 +73,30 @@ export function staffTicketVerifierConfig(binding: PrivateOrganizationRuntimeBin
     consumeNonce: binding.consumeNonce };
 }
 
+/** Fail closed unless the registration channel shares no audience, key id or key material with any other channel. */
+export function registrationVerifierConfig(binding: PrivateOrganizationRuntimeBinding) {
+  const reg = binding.orgRegister;
+  if (!reg || typeof reg !== 'object') throw new Error('registration binding incomplete');
+  const ids = [...(reg.allowedKeyIds || [])];
+  const material = (v: Buffer | string) => Buffer.from(v).toString('hex');
+  const staff = binding.staffWorkload;
+  const otherIds = new Set([...binding.allowedKeyIds, ...Object.keys(binding.keys || {}),
+    ...(staff ? [...(staff.allowedKeyIds || []), ...Object.keys(staff.keys || {})] : [])]);
+  const otherMaterial = new Set([...Object.values(binding.keys || {}), binding.cursorSecret,
+    ...(staff ? Object.values(staff.keys || {}) : [])].map(material));
+  if (!reg.audience || reg.audience === binding.audience || reg.audience === staff?.audience || !ids.length
+    || ids.some((id) => otherIds.has(id) || !reg.keys?.[id] || otherMaterial.has(material(reg.keys[id])))) {
+    throw new Error('registration workload must use its own audience and keys');
+  }
+  return { keys: reg.keys, allowedKeyIds: ids, audience: reg.audience, sourceInstance: binding.sourceInstance,
+    consumeNonce: binding.consumeNonce };
+}
+
 /** Mount on the existing HTTP server; an unavailable binding closes only this API. */
 export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketModel: Model<any>): WindowsTicketLink | null {
   let router: any;
   let tickets: any;
+  let registrations: any;
   let windowsTicketLink: WindowsTicketLink | null = null;
   if (modulePath) {
     try {
@@ -87,6 +114,13 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
       });
       router = createOrganizationReadRouter({ sourceInstance: binding.sourceInstance,
         repository, workloadVerifier, cursorCodec, centralAuthorizer: binding.centralAuthorizer });
+      if (binding.orgRegister) {
+        // A broken registration binding closes only this route; owner-read and tickets are unchanged.
+        try {
+          registrations = createOrganizationRegistrationRouter({ sourceInstance: binding.sourceInstance,
+            workloadVerifier: createHmacWorkloadVerifier(registrationVerifierConfig(binding)), ticketModel });
+        } catch { registrations = undefined; log.error('Organization registration binding unavailable; registration disabled'); }
+      }
       if (binding.staffWorkload || binding.staffPrincipals) {
         // A broken staff binding closes only the ticket gateway; owner-read keeps working.
         try {
@@ -117,7 +151,7 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
       }
     } catch {
       // Never log key material, adapter errors, or central credentials.
-      router = undefined; tickets = undefined; setTelegramHandoff(null); setTelegramResultView(null); windowsTicketLink = null;
+      router = undefined; tickets = undefined; registrations = undefined; setTelegramHandoff(null); setTelegramResultView(null); windowsTicketLink = null;
       setOnboardingClient(null);
       log.error('Private organization API binding unavailable; access disabled');
     }
@@ -125,6 +159,11 @@ export function mountOrganizationRuntime(app: any, modulePath: unknown, ticketMo
   app.use((req: any, res: any, next: any) => {
     if (req.path !== '/internal/v1' && !req.path.startsWith('/internal/v1/')) return next();
     if (!router) return res.status(503).json({ schema_version: 1, error: 'source unavailable' });
+    if (req.path === REGISTRATION_PATH) {
+      // Own router and verifier; never the GET-only read router (which keeps answering 405 to any write).
+      if (!registrations) return res.status(503).json({ schema_version: 1, error: 'source unavailable' });
+      return registrations(req, res, next);
+    }
     if (TICKET_PATH.test(req.path)) {
       if (!tickets) return res.status(503).json({ schema_version: 1, error: 'source unavailable' });
       return tickets(req, res, next);
