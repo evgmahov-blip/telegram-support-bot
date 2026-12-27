@@ -13,7 +13,9 @@ export const OPERATIONS = ['publish-catalog', 'claim-checks', 'publish-checks', 
 export function engineerPolicy(): ai.EngineerPolicy {
   const config = cache.config;
   const base: ai.EngineerPolicy = { enabled: config.ai_engineer_enabled === true, scope: config.ai_engineer_scope || 'most-support-vm3902',
-    staff: (config.staff_roles || []).map(s => ({ telegram_id: String(s.telegram_id), role: s.role })) };
+    // Deactivated rows carry no role (as team.getStaffRole); otherwise deactivation would not change the fingerprint.
+    staff: (config.staff_roles || []).filter(s => s.active !== false)
+      .map(s => ({ telegram_id: String(s.telegram_id), role: s.role })) };
   const canary = ai.parseCanaryPolicy(config.ai_engineer_mode, config.ai_engineer_canary_admission, base);
   return canary ? { ...base, canary } : base;
 }
