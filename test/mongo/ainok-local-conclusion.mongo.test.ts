@@ -128,7 +128,7 @@ function runDriver(input: Record<string, unknown>, timeoutMs = 30000) {
   return new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
     // Async child: this event loop serves the bridge RPC the child connects to. Minimal env, no network.
     // The PG chain additionally gets only the disposable-PG locations (no DSN, key or network).
-    const pgEnv = input.authority === 'pg'
+    const pgEnv = input.authority === 'pg' || input.routed !== undefined
       ? Object.fromEntries(PG_ENV.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]!])) : {};
     const child = spawn('python3', ['-I', '-B', script], { stdio: ['pipe', 'pipe', 'pipe'],
       env: { PATH: process.env.PATH || '/usr/bin:/bin', ...pgEnv } });
@@ -348,4 +348,149 @@ describe('AINOK2 run_local_conclusion against the real bridge', () => {
     expect((await call('ainok2:alice', id, 'context')).json.ticket.status).toBe('closed');
     expect(sent).toEqual([]);
   }, 200000);
+});
+
+/**
+ * Routed mode of the same host entry function (run_host_pass + protected `routed` config): staff routing
+ * attributes set on the signed gateway handoff -> pinned in the task (authority-bound) -> delivered only via the
+ * opt-in summarizer-status after the bridge's tenant/binding/revision/snapshot/lease checks -> routing -> local
+ * Qwen stand-in, real SupportCloudInvocation to a synthetic AF_UNIX egress (Claude/GPT/MiMo endpoints), PgRouteLedger
+ * on a disposable PostgreSQL. No provider, no credential, no client message.
+ */
+const RISK_FALSE = { data_loss: false, security_incident: false, mass_outage: false, org_binding_error: false,
+  transfer_forbidden: false };
+const SIMPLE = { category: 'workspace-howto', symptom_count: 1, sufficient_data: true, dependent_components: 0,
+  dependency_established: false, repeat_after_standard_step: false, source_conflict: false, plausible_explanations: 1,
+  competing_bindings: false, staff_mark: null, risk: RISK_FALSE };
+const LINKED = { ...SIMPLE, category: 'network', symptom_count: 2, dependent_components: 3, dependency_established: true };
+const REPEAT = { ...SIMPLE, category: 'network', symptom_count: 2, repeat_after_standard_step: true };
+const AMBIGUOUS = { ...SIMPLE, plausible_explanations: 2 };
+const EP = { claude: 'endpoint-synthetic-claude-opus', gpt: 'endpoint-synthetic-gpt', mimo: 'endpoint-synthetic-mimo-review' };
+
+async function routedTicket(routing?: Record<string, unknown>) {
+  const ticketId = await db.getNextTicketId();
+  await db.Supportee.create({ ticketId, userid: `client-${ticketId}`, messenger: 'telegram', status: 'open', name: 'Synthetic client',
+    assigned_to: STAFF.alice, organization_ref: orgRef(ORG_A), organization_owner_version: 1 } as any);
+  await db.persistTicketMessage(ticketId, 'user', `client-${ticketId}`, 'The Workspace client cannot connect after the update.');
+  const ctx = await call('ainok2:alice', ticketId, 'context');
+  const handoff = await call('ainok2:alice', ticketId, 'actions', { op: 'ai_handoff', idempotency_key: randomUUID(),
+    version: ctx.json.ticket.version, goal: 'Draft for staff', binding_id: 'synthetic-host', binding_version: 1,
+    ...(routing ? { routing } : {}) });
+  expect(handoff.status).toBe(200);
+  await new EngineerWorker().tick();
+  const job = (await db.Supportee.findOne({ ticketId }).lean() as any).ai_engineer;
+  expect([job.state, job.projection_pending]).toEqual(['summarizing', null]);
+  // Staff attributes are pinned with the admitting actor's registry role; the ticket text contributed nothing.
+  expect(job.routing_attributes ?? null).toEqual(routing ? { ...routing, marked_by_role: 'agent' } : null);
+  return ticketId;
+}
+
+async function routedRun(routed: Record<string, unknown>) {
+  const run = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: randomUUID(), routed }, 150000);
+  expect({ code: run.code, signal: run.signal, stderr: run.stderr }).toEqual({ code: 0, signal: null, stderr: '' });
+  const out = JSON.parse(run.stdout);
+  for (const prompt of out.cloud_prompts) expect(prompt).not.toMatch(/7000001|ainok2:|3f0e7c9a|client-\d|Synthetic client/);
+  expect(out.cloud_auth.every((a: string[]) => a.length === 0)).toBe(true); // no credential in this process
+  expect(out.cloud_tools.every((t: string[]) => t.length === 0)).toBe(true); // tool-free
+  return out;
+}
+
+function expectRoutedOperations(ops: string[], final: string) {
+  expect(ops[0]).toBe('claim-summarizer');
+  expect(ops[ops.length - 1]).toBe(final);
+  expect(ops.slice(1, -1).every((op) => op === 'summarizer-status')).toBe(true);
+}
+
+(PG_CHAIN ? describe : describe.skip)('AINOK2 routed conclusion (run_routed_conclusion) against the real bridge', () => {
+  test('gateway refuses malformed routing attributes before any effect', async () => {
+    const ticketId = await db.getNextTicketId();
+    await db.Supportee.create({ ticketId, userid: `client-${ticketId}`, messenger: 'telegram', status: 'open', name: 'Synthetic client',
+      assigned_to: STAFF.alice, organization_ref: orgRef(ORG_A), organization_owner_version: 1 } as any);
+    const ctx = await call('ainok2:alice', ticketId, 'context');
+    for (const routing of [{ ...SIMPLE, category: 'Not A Category!' }, { ...SIMPLE, extra: true }, { ...SIMPLE, risk: {} },
+      { ...SIMPLE, staff_mark: 'cloud_please' }]) {
+      const r = await call('ainok2:alice', ticketId, 'actions', { op: 'ai_handoff', idempotency_key: randomUUID(),
+        version: ctx.json.ticket.version, goal: 'Draft', binding_id: 'synthetic-host', binding_version: 1, routing });
+      expect([r.status, r.json.field]).toEqual([400, 'routing']);
+    }
+    expect((await db.Supportee.findOne({ ticketId }).lean() as any).ai_engineer ?? null).toBeNull();
+  });
+
+  test('simple -> local Qwen publishes; cloud fallback pinned but not called', async () => {
+    const id = await routedTicket(SIMPLE);
+    const out = await routedRun({ cloud: true });
+    const [o] = out.outcomes;
+    expect([o.status, o.ticket_id, o.source, o.route.class, o.route.plan, o.route.cloud_profile])
+      .toEqual(['published', id, 'local', 'simple', 'local_then_cloud', 'gpt']);
+    expect([out.local_sends, out.cloud_endpoints, out.cloud_state, out.route_plans]).toEqual([1, [], 'policy_loaded', 1]);
+    expectRoutedOperations(out.operations, 'publish-conclusion');
+    const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+    expect([job.state, job.conclusion]).toEqual(['awaiting_operator', out.conclusions.local]);
+    expect(sent).toEqual([]);
+  });
+
+  test('complex, linked systems -> Claude Opus draft; repeat after standard step -> GPT draft', async () => {
+    for (const [routing, endpoint, profile] of [[LINKED, EP.claude, 'claude-opus'], [REPEAT, EP.gpt, 'gpt']] as const) {
+      const id = await routedTicket(routing);
+      const out = await routedRun({ cloud: true });
+      const [o] = out.outcomes;
+      expect([o.status, o.ticket_id, o.source, o.route.class, o.route.plan, o.route.cloud_profile])
+        .toEqual(['published', id, 'cloud', 'complex', 'cloud', profile]);
+      expect([out.local_sends, out.cloud_endpoints]).toEqual([0, [endpoint]]);
+      expect(out.route_effects).toEqual([{ state: expect.any(String) }]);
+      expectRoutedOperations(out.operations, 'publish-conclusion');
+      const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+      expect([job.state, job.conclusion]).toEqual(['awaiting_operator', out.conclusions.cloud]);
+    }
+    expect(sent).toEqual([]);
+  });
+
+  test('ambiguous -> local draft, independent MiMo review agrees -> local draft published', async () => {
+    const id = await routedTicket(AMBIGUOUS);
+    const out = await routedRun({ cloud: true });
+    const [o] = out.outcomes;
+    expect([o.status, o.ticket_id, o.source, o.route.class, o.route.plan, o.route.review_profile])
+      .toEqual(['published', id, 'local', 'ambiguous', 'local_then_review', 'mimo-review']);
+    expect([out.local_sends, out.cloud_endpoints]).toEqual([1, [EP.mimo]]);
+    expectRoutedOperations(out.operations, 'publish-conclusion');
+    expect((await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer.conclusion).toEqual(out.conclusions.local);
+  });
+
+  test('cloud OFF by default: complex goes to staff without any cloud call; no attributes stays ambiguous/local', async () => {
+    const complexId = await routedTicket(LINKED);
+    let out = await routedRun({});
+    expect(out.cloud_state).toBe('support_cloud_policy_absent');
+    expect([out.outcomes[0].status, out.outcomes[0].ticket_id, out.outcomes[0].route.plan, out.local_sends, out.cloud_endpoints])
+      .toEqual(['failed', complexId, 'staff', 0, []]);
+    expect((await db.Supportee.findOne({ ticketId: complexId }).lean() as any).ai_engineer.failure_code).toBe('model_unavailable');
+    const plainId = await routedTicket();
+    out = await routedRun({});
+    expect([out.outcomes[0].status, out.outcomes[0].ticket_id, out.outcomes[0].route.class, out.cloud_endpoints])
+      .toEqual(['published', plainId, 'ambiguous', []]);
+    expect(out.outcomes[0].route.reasons).toContain('ROUTING_CONTEXT_ABSENT');
+  });
+
+  test('split rollout: the unchanged local runner still serves a task that carries routing attributes', async () => {
+    const id = await routedTicket(LINKED);
+    const run = await runDriver({ socket: bridgeSocket, scope: SCOPE, claim_id: randomUUID(), content: 'valid',
+      conclusion_protocol: 'support-conclusion-v2' });
+    expect(run.code).toBe(0);
+    const out = JSON.parse(run.stdout);
+    expect([out.outcome.status, out.outcome.ticket_id, out.model_sends]).toEqual(['published', id, 1]);
+    expect(out.operations).toEqual(['claim-summarizer', 'summarizer-status', 'summarizer-status', 'publish-conclusion']);
+  });
+
+  // Last: the unknown task keeps its lease and stays summarizing.
+  test('cloud outcome UNKNOWN: no publication, and a second pass never sends again', async () => {
+    const id = await routedTicket(REPEAT);
+    const out = await routedRun({ cloud: true, cloud_modes: { [EP.gpt]: 'drop' }, passes: 2 });
+    // The second pass cannot even claim: the bot keeps the unknown pass's lease (no new claim id takes over).
+    expect(out.outcomes.map((o: any) => o.status)).toEqual(['outcome_unknown', 'idle']);
+    expect(out.cloud_endpoints).toEqual([EP.gpt]);
+    expect(out.operations).not.toContain('publish-conclusion');
+    expect(out.operations).not.toContain('fail-conclusion');
+    const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+    expect([job.state, job.conclusion ?? null]).toEqual(['summarizing', null]);
+    expect(sent).toEqual([]);
+  });
 });

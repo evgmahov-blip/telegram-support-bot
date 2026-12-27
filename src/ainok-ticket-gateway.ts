@@ -66,14 +66,20 @@ export const FIELD_RULES: Record<string, Check> = {
   cause: str(0, 1000), actions: str(1, 2000), check: str(0, 1000),           // finishWork limits
   confirm: (v) => v === true,                                                // explicit human confirmation
 };
-export type ActionRequest = { op: Operation; idempotency_key: string; version: string } & Record<string, unknown>;
+const OPTIONAL_HANDOFF_FIELDS = ['routing'];
+export type ActionRequest ={ op: Operation; idempotency_key: string; version: string } & Record<string, unknown>;
 export function validateAction(body: unknown): ActionRequest {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new InvalidRequest('body');
   const b = body as Record<string, unknown>;
   if (typeof b.op !== 'string' || !Object.prototype.hasOwnProperty.call(OPERATION_PERMISSIONS, b.op)) throw new InvalidRequest('op');
   const allowed = ['op', 'idempotency_key', 'version', ...OPERATION_FIELDS[b.op as Operation]];
-  for (const key of Object.keys(b)) if (!allowed.includes(key)) throw new InvalidRequest(key);
+  // Opt-in, ai_handoff only: staff routing attributes (support-routing-context-v1 source). Absent = unknown.
+  const optional: string[] = b.op === 'ai_handoff' ? OPTIONAL_HANDOFF_FIELDS : [];
+  for (const key of Object.keys(b)) if (!allowed.includes(key) && !optional.includes(key)) throw new InvalidRequest(key);
   for (const key of allowed.slice(1)) if (!(key in b) || !FIELD_RULES[key](b[key])) throw new InvalidRequest(key);
+  if ('routing' in b) {
+    try { ai.validateRoutingAttributes(b.routing); } catch { throw new InvalidRequest('routing'); }
+  }
   return b as ActionRequest;
 }
 
@@ -342,7 +348,9 @@ export function createAinokTicketRouter(config: TicketGatewayConfig): any {
       const request_id = admittedRequestId ?? derivedUuid('ainok-ai-request', principal, key);
       const task_id = current ? current.task_id : derivedUuid('ainok-ai-task', principal, key);
       // The task carries its OrgRef: the bridge rechecks it against the ticket and staffAiBindings on every step.
-      let job = await store.submit(id, staff, binding, input, { task_id, request_id }, undefined, org, ticketContext);
+      // Optional staff routing attributes of this authorized principal: pinned and bound into the task authority.
+      const routing = body.routing === undefined ? undefined : ai.validateRoutingAttributes(body.routing);
+      let job = await store.submit(id, staff, binding, input, { task_id, request_id }, undefined, org, ticketContext, routing);
       // Drain the ai.task_submitted audit outbox exactly as the bot worker does; the bridge only
       // hands out tasks without a pending projection. A failure here is left to the worker.
       try { job = (await store.repair(id)) ?? job; } catch { /* retried by the AI engineer worker */ }
