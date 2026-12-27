@@ -324,10 +324,15 @@ export interface EngineerTask {
   /** Gateway handoff only, opt-in: staff routing attributes pinned at admission (see routingContext). */
   routing_attributes?: PinnedRoutingAttributes;
 }
-export function authorized(policy: EngineerPolicy, ticket: TicketAuthority, actor: string): boolean {
+function authorizedStaffRole(policy: EngineerPolicy, ticket: TicketAuthority, actor: string) {
   const role = policy.staff.find(member => member.telegram_id === actor)?.role;
-  return policy.enabled === true && ticket.ai_banned !== true && ACTIVE_TICKETS.includes(ticket.status as typeof ACTIVE_TICKETS[number])
+  const allowed = policy.enabled === true && ticket.ai_banned !== true
+    && ACTIVE_TICKETS.includes(ticket.status as typeof ACTIVE_TICKETS[number])
     && (role === 'admin' || role === 'supervisor' || (role === 'agent' && ticket.assigned_to === actor));
+  return allowed ? role : undefined;
+}
+export function authorized(policy: EngineerPolicy, ticket: TicketAuthority, actor: string): boolean {
+  return authorizedStaffRole(policy, ticket, actor) !== undefined;
 }
 export function current(task: EngineerTask, ticket: TicketAuthority, policy: EngineerPolicy): boolean {
   return task.ticket_id === ticket.ticketId && task.ticket_epoch === (ticket.ai_epoch ?? 0)
@@ -347,7 +352,8 @@ export function projection(request: string, version: number, type: string, actor
 export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, actor: string, binding: Binding,
   input: TaskInput, now: number, ids: { task_id: string; request_id: string } = { task_id: randomUUID(), request_id: randomUUID() },
   revision = 1, orgRef?: OrgRef, ticketContext?: Omit<TicketContext, 'captured_at'>, routing?: RoutingAttributes): EngineerTask {
-  requireEngineer(authorized(policy, ticket, actor), 'not_authorized');
+  const role = authorizedStaffRole(policy, ticket, actor);
+  requireEngineer(role !== undefined, 'not_authorized');
   requireEngineer(/^[a-z][a-z0-9-]{0,63}$/.test(policy.scope), 'invalid_scope');
   uuid(ids.task_id); uuid(ids.request_id);
   requireEngineer(Number.isSafeInteger(ticket.ticketId) && ticket.ticketId > 0
@@ -361,7 +367,7 @@ export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, acto
   // Routing attributes exist only on scoped gateway (v2) tasks; the admitting actor's registry role is recorded.
   requireEngineer(!routing || (pinned && orgRef), 'invalid_routing_context');
   const routingPinned: PinnedRoutingAttributes | undefined = routing ? { ...validateRoutingAttributes(routing),
-    marked_by_id: actor, marked_by_role: policy.staff.find(member => member.telegram_id === actor)?.role as string } : undefined;
+    marked_by_id: actor, marked_by_role: role } : undefined;
   if (routingPinned) validatePinnedRouting(routingPinned);
   const admission = canaryWindow(policy, now);
   requireEngineer(canaryMatches(policy, { scope: policy.scope, ticket_id: ticket.ticketId, request_id: ids.request_id, revision,

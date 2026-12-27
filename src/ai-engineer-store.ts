@@ -178,9 +178,11 @@ export class EngineerStore {
   async submit(ticketId: number, actor: string, binding: Binding, input: TaskInput,
     ids?: { task_id: string; request_id: string }, fence?: AdmissionFence, orgRef?: OrgRef,
     ticketContext?: Omit<TicketContext, 'captured_at'>, routing?: task.RoutingAttributes): Promise<EngineerTask> {
-    const ticket = await this.read(ticketId); this.access(ticket, actor);
+    const ticket = await this.read(ticketId);
     const previous = ticket.ai_engineer ?? null;
     const policy = this.policy();
+    task.requireEngineer(task.authorized(policy, ticket, actor), 'not_authorized');
+    const routingPolicy = routing ? task.policyFingerprint(policy) : null;
     if (ids && previous?.request_id === ids.request_id) {
       if (task.current(previous, ticket, policy)) {
         task.requireEngineer(previous.requested_by === actor
@@ -227,8 +229,12 @@ export class EngineerStore {
       await this.persistence.archive(task.archiveSnapshot(previous), previous.continuation);
     }
     const nextIds = ids ?? (previous ? { task_id: previous.task_id, request_id: randomUUID() } : undefined);
-    const next = task.createTask(ticket, this.policy(), actor, binding, input, this.clock(), nextIds, (previous?.revision ?? 0) + 1,
-      orgRef, ticketContext, routing);
+    const admissionPolicy = this.policy();
+    if (routingPolicy !== null) {
+      task.requireEngineer(task.policyFingerprint(admissionPolicy) === routingPolicy, 'authority_changed');
+    }
+    const next = task.createTask(ticket, admissionPolicy, actor, binding, input, this.clock(), nextIds,
+      (previous?.revision ?? 0) + 1, orgRef, ticketContext, routing);
     return this.commit(ticket, previous, next, fence, true);
   }
   private async active(ticketId: number, requestId: string): Promise<{ ticket: EngineerTicket; job: EngineerTask }> {

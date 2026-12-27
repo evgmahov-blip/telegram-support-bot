@@ -88,6 +88,24 @@ describe('support-routing-context-v1 via opt-in summarizer-status', () => {
       { ...policy, staff: [{ telegram_id: '2', role: 'admin' }] })).toThrow('authority_changed');
   });
 
+  it('rejects a role change between access validation and routing admission', async () => {
+    setup();
+    liveTicket.ai_engineer = null;
+    const changed = { ...policy, staff: [{ telegram_id: '1', role: 'supervisor' }] };
+    const getPolicy = jest.fn().mockReturnValueOnce(policy).mockReturnValue(changed);
+    const persistence: EngineerPersistence = {
+      read: jest.fn(async () => liveTicket),
+      compareAndSet: jest.fn(),
+      emit: jest.fn(),
+      archive: jest.fn(),
+    };
+    const store = new EngineerStore(getPolicy, persistence, () => now);
+    await expect(store.submit(ticket.ticketId, '1', binding, ai.snapshotInput('Draft'),
+      { task_id: job.task_id, request_id: job.request_id }, undefined, org, context, ROUTING))
+      .rejects.toMatchObject({ code: 'authority_changed' });
+    expect(persistence.compareAndSet).not.toHaveBeenCalled();
+  });
+
   it('returns null (unknown) for a task without staff attributes', async () => {
     setup();
     const claim = await claimed();
