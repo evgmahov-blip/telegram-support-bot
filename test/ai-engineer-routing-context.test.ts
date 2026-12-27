@@ -88,7 +88,7 @@ describe('support-routing-context-v1 via opt-in summarizer-status', () => {
       { ...policy, staff: [{ telegram_id: '2', role: 'admin' }] })).toThrow('authority_changed');
   });
 
-  it('rejects a role change between access validation and routing admission', async () => {
+  it.each([undefined, ROUTING])('rejects a role change between access validation and admission (%p)', async (routing) => {
     setup();
     liveTicket.ai_engineer = null;
     const changed = { ...policy, staff: [{ telegram_id: '1', role: 'supervisor' }] };
@@ -101,7 +101,7 @@ describe('support-routing-context-v1 via opt-in summarizer-status', () => {
     };
     const store = new EngineerStore(getPolicy, persistence, () => now);
     await expect(store.submit(ticket.ticketId, '1', binding, ai.snapshotInput('Draft'),
-      { task_id: job.task_id, request_id: job.request_id }, undefined, org, context, ROUTING))
+      { task_id: job.task_id, request_id: job.request_id }, undefined, org, context, routing))
       .rejects.toMatchObject({ code: 'authority_changed' });
     expect(persistence.compareAndSet).not.toHaveBeenCalled();
   });

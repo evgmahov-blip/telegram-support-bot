@@ -182,7 +182,7 @@ export class EngineerStore {
     const previous = ticket.ai_engineer ?? null;
     const policy = this.policy();
     task.requireEngineer(task.authorized(policy, ticket, actor), 'not_authorized');
-    const routingPolicy = routing ? task.policyFingerprint(policy) : null;
+    const admissionFingerprint = task.policyFingerprint(policy);
     if (ids && previous?.request_id === ids.request_id) {
       if (task.current(previous, ticket, policy)) {
         task.requireEngineer(previous.requested_by === actor
@@ -229,11 +229,8 @@ export class EngineerStore {
       await this.persistence.archive(task.archiveSnapshot(previous), previous.continuation);
     }
     const nextIds = ids ?? (previous ? { task_id: previous.task_id, request_id: randomUUID() } : undefined);
-    const admissionPolicy = this.policy();
-    if (routingPolicy !== null) {
-      task.requireEngineer(task.policyFingerprint(admissionPolicy) === routingPolicy, 'authority_changed');
-    }
-    const next = task.createTask(ticket, admissionPolicy, actor, binding, input, this.clock(), nextIds,
+    task.requireEngineer(task.policyFingerprint(this.policy()) === admissionFingerprint, 'authority_changed');
+    const next = task.createTask(ticket, policy, actor, binding, input, this.clock(), nextIds,
       (previous?.revision ?? 0) + 1, orgRef, ticketContext, routing);
     return this.commit(ticket, previous, next, fence, true);
   }
