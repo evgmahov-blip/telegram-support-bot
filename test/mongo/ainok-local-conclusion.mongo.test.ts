@@ -493,7 +493,7 @@ function expectRoutedOperations(ops: string[], final: string) {
     beforeRoutingHeartbeat = () => { member.role = 'supervisor'; };
     try {
       const out = await routedRun({ cloud: true });
-      expect(out.outcomes).toEqual([{ status: 'lease_lost', code: 'authority_changed' }]);
+      expect(out.outcomes).toEqual([{ status: 'lease_lost', code: 'authority_changed', latency_ms: 0 }]);
       expect(out.operations).toEqual(['claim-summarizer', 'summarizer-status']);
       expect([out.local_sends, out.cloud_endpoints, sent]).toEqual([0, [], []]);
       const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
