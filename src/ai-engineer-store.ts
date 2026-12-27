@@ -220,16 +220,17 @@ export class EngineerStore {
       }
     }
     checkAdmission(ticket, fence);
+    task.requireEngineer(task.policyFingerprint(this.policy()) === admissionFingerprint, 'authority_changed');
     if (previous) {
       // Starting fresh uses current admission, never the old worker's authority.
       // In particular, a transferred/closed-and-reopened task must not trap its new owner.
       task.requireEngineer(task.TERMINAL.has(previous.state) && !previous.projection_pending, 'task_exists');
-      task.requireEngineer(!previous.continuation || !task.current(previous, ticket, this.policy()), 'continuation_exists');
+      task.requireEngineer(!previous.continuation || !task.current(previous, ticket, policy), 'continuation_exists');
       task.requireEngineer(!ids || ids.task_id === previous.task_id, 'task_changed');
       await this.persistence.archive(task.archiveSnapshot(previous), previous.continuation);
+      task.requireEngineer(task.policyFingerprint(this.policy()) === admissionFingerprint, 'authority_changed');
     }
     const nextIds = ids ?? (previous ? { task_id: previous.task_id, request_id: randomUUID() } : undefined);
-    task.requireEngineer(task.policyFingerprint(this.policy()) === admissionFingerprint, 'authority_changed');
     const next = task.createTask(ticket, policy, actor, binding, input, this.clock(), nextIds,
       (previous?.revision ?? 0) + 1, orgRef, ticketContext, routing);
     return this.commit(ticket, previous, next, fence, true);

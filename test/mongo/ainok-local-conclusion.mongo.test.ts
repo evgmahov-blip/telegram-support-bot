@@ -79,6 +79,7 @@ const nonces = new Set<string>();
 let apiSocket = '', bridgeSocket = '';
 let server: http.Server, rpc: net.Server;
 const rpcOperations: string[] = [];
+let beforeRoutingHeartbeat: (() => void) | undefined;
 const CONCLUSION_OPERATIONS = ['claim-summarizer', 'summarizer-status', 'publish-conclusion', 'fail-conclusion'];
 
 /** Same envelope and limits as ai-engineer-bridge main(); only the four conclusion operations. */
@@ -88,6 +89,11 @@ async function bridgeEnvelope(line: string): Promise<string> {
     ai.requireEngineer(CONCLUSION_OPERATIONS.includes(operation), 'operation_denied');
     ai.requireEngineer(Buffer.byteLength(JSON.stringify(payload)) <= 24 * 1024, 'payload_too_large');
     rpcOperations.push(operation);
+    if (operation === 'summarizer-status' && payload.routing_context && beforeRoutingHeartbeat) {
+      const changeStaffRegistry = beforeRoutingHeartbeat;
+      beforeRoutingHeartbeat = undefined;
+      changeStaffRegistry();
+    }
     const result = await executeBridge(operation, payload, bridgeDependencies());
     ai.requireEngineer(ai.byteSize(result) <= 24 * 1024, 'response_too_large');
     return JSON.stringify({ ok: true, result });
@@ -478,6 +484,24 @@ function expectRoutedOperations(ops: string[], final: string) {
     const out = JSON.parse(run.stdout);
     expect([out.outcome.status, out.outcome.ticket_id, out.model_sends]).toEqual(['published', id, 1]);
     expect(out.operations).toEqual(['claim-summarizer', 'summarizer-status', 'summarizer-status', 'publish-conclusion']);
+  });
+
+  test('a revoked staff role at the first routing heartbeat stops the worker without calling a model', async () => {
+    const id = await routedTicket(LINKED);
+    const member = cache.config.staff_roles.find(entry => String(entry.telegram_id) === STAFF.alice)!;
+    const originalRole = member.role;
+    beforeRoutingHeartbeat = () => { member.role = 'supervisor'; };
+    try {
+      const out = await routedRun({ cloud: true });
+      expect(out.outcomes).toEqual([{ status: 'lease_lost', code: 'authority_changed' }]);
+      expect(out.operations).toEqual(['claim-summarizer', 'summarizer-status']);
+      expect([out.local_sends, out.cloud_endpoints, sent]).toEqual([0, [], []]);
+      const job = (await db.Supportee.findOne({ ticketId: id }).lean() as any).ai_engineer;
+      expect([job.state, job.conclusion ?? null]).toEqual(['summarizing', null]);
+    } finally {
+      member.role = originalRole;
+      beforeRoutingHeartbeat = undefined;
+    }
   });
 
   // Last: the unknown task keeps its lease and stays summarizing.
