@@ -13,7 +13,9 @@ export const OPERATIONS = ['publish-catalog', 'claim-checks', 'publish-checks', 
 export function engineerPolicy(): ai.EngineerPolicy {
   const config = cache.config;
   const base: ai.EngineerPolicy = { enabled: config.ai_engineer_enabled === true, scope: config.ai_engineer_scope || 'most-support-vm3902',
-    staff: (config.staff_roles || []).map(s => ({ telegram_id: String(s.telegram_id), role: s.role })) };
+    // Deactivated rows carry no role (as team.getStaffRole); otherwise deactivation would not change the fingerprint.
+    staff: (config.staff_roles || []).filter(s => s.active !== false)
+      .map(s => ({ telegram_id: String(s.telegram_id), role: s.role })) };
   const canary = ai.parseCanaryPolicy(config.ai_engineer_mode, config.ai_engineer_canary_admission, base);
   return canary ? { ...base, canary } : base;
 }
@@ -215,8 +217,12 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
   if (['summarizer-status', 'publish-conclusion', 'fail-conclusion'].includes(operation)) {
     const base = ['deployment_scope', 'protocol', 'ticket_id', 'request_id', 'claim_id', 'revision',
       'authority_digest', 'policy_fingerprint', 'snapshot_digest'];
+    // Opt-in (routed worker only): `summarizer-status` with routing_context = schema also returns the
+    // server-owned routing context of this exact task. Without the key the request/response are unchanged.
+    const routed = operation === 'summarizer-status' && Object.prototype.hasOwnProperty.call(p, 'routing_context');
     ai.exact(p, operation === 'publish-conclusion' ? [...base, 'result']
-      : operation === 'fail-conclusion' ? [...base, 'code'] : base);
+      : operation === 'fail-conclusion' ? [...base, 'code'] : routed ? [...base, 'routing_context'] : base);
+    if (routed) ai.requireEngineer(p.routing_context === ai.ROUTING_CONTEXT_SCHEMA, 'routing_context_denied');
     ai.uuid(p.request_id); ai.uuid(p.claim_id);
     ai.requireEngineer(Number.isSafeInteger(p.ticket_id) && Number(p.ticket_id) > 0, 'invalid_ticket');
     const ticket = await d.store.read(Number(p.ticket_id)), job = ticket.ai_engineer;
@@ -239,8 +245,10 @@ export async function executeBridge(operation: string, payload: unknown, d: Brid
       && projection.snapshot_digest === p.snapshot_digest, 'snapshot_changed');
     if (operation === 'summarizer-status') {
       const renewed = await d.store.renewSummarizer(Number(p.ticket_id), p.request_id, p.claim_id, p.snapshot_digest);
+      // Issued only after tenant/org binding, authority, revision, snapshot and the renewed lease were all checked.
       return { protocol: p.protocol, status: renewed.state, eligible: true,
         lease_until: renewed.summarizer!.until, task: publicEnvelope(renewed), snapshot_digest: p.snapshot_digest,
+        ...(routed ? { routing_context: ai.routingContext(renewed, policy) } : {}),
         execution_allowed: false };
     }
     if (operation === 'publish-conclusion') {

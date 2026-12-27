@@ -177,17 +177,21 @@ export class EngineerStore {
   }
   async submit(ticketId: number, actor: string, binding: Binding, input: TaskInput,
     ids?: { task_id: string; request_id: string }, fence?: AdmissionFence, orgRef?: OrgRef,
-    ticketContext?: Omit<TicketContext, 'captured_at'>): Promise<EngineerTask> {
-    const ticket = await this.read(ticketId); this.access(ticket, actor);
+    ticketContext?: Omit<TicketContext, 'captured_at'>, routing?: task.RoutingAttributes): Promise<EngineerTask> {
+    const ticket = await this.read(ticketId);
     const previous = ticket.ai_engineer ?? null;
     const policy = this.policy();
+    task.requireEngineer(task.authorized(policy, ticket, actor), 'not_authorized');
+    const admissionFingerprint = task.policyFingerprint(policy);
     if (ids && previous?.request_id === ids.request_id) {
       if (task.current(previous, ticket, policy)) {
         task.requireEngineer(previous.requested_by === actor
           && previous.input_digest === task.digest(task.snapshotInput(input.goal, input.history, input.feedback))
           && task.digest(previous.binding) === task.digest(binding)
           && task.digest(previous.org_ref ?? null) === task.digest(orgRef ?? null)
-          && !!previous.ticket_context === !!ticketContext, 'request_conflict');
+          && !!previous.ticket_context === !!ticketContext
+          && task.digest(previous.routing_attributes ? task.staffRoutingAttributes(previous.routing_attributes) : null)
+            === task.digest(routing ? task.validateRoutingAttributes(routing) : null), 'request_conflict');
         return previous;
       }
       // A stale immutable request is never reusable. In canary mode, report a changed
@@ -216,17 +220,19 @@ export class EngineerStore {
       }
     }
     checkAdmission(ticket, fence);
+    task.requireEngineer(task.policyFingerprint(this.policy()) === admissionFingerprint, 'authority_changed');
     if (previous) {
       // Starting fresh uses current admission, never the old worker's authority.
       // In particular, a transferred/closed-and-reopened task must not trap its new owner.
       task.requireEngineer(task.TERMINAL.has(previous.state) && !previous.projection_pending, 'task_exists');
-      task.requireEngineer(!previous.continuation || !task.current(previous, ticket, this.policy()), 'continuation_exists');
+      task.requireEngineer(!previous.continuation || !task.current(previous, ticket, policy), 'continuation_exists');
       task.requireEngineer(!ids || ids.task_id === previous.task_id, 'task_changed');
       await this.persistence.archive(task.archiveSnapshot(previous), previous.continuation);
+      task.requireEngineer(task.policyFingerprint(this.policy()) === admissionFingerprint, 'authority_changed');
     }
     const nextIds = ids ?? (previous ? { task_id: previous.task_id, request_id: randomUUID() } : undefined);
-    const next = task.createTask(ticket, this.policy(), actor, binding, input, this.clock(), nextIds, (previous?.revision ?? 0) + 1,
-      orgRef, ticketContext);
+    const next = task.createTask(ticket, policy, actor, binding, input, this.clock(), nextIds,
+      (previous?.revision ?? 0) + 1, orgRef, ticketContext, routing);
     return this.commit(ticket, previous, next, fence, true);
   }
   private async active(ticketId: number, requestId: string): Promise<{ ticket: EngineerTicket; job: EngineerTask }> {
