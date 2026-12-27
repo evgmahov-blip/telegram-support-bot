@@ -381,7 +381,7 @@ async function routedTicket(routing?: Record<string, unknown>) {
   const job = (await db.Supportee.findOne({ ticketId }).lean() as any).ai_engineer;
   expect([job.state, job.projection_pending]).toEqual(['summarizing', null]);
   // Staff attributes are pinned with the admitting actor's registry role; the ticket text contributed nothing.
-  expect(job.routing_attributes ?? null).toEqual(routing ? { ...routing, marked_by_role: 'agent' } : null);
+  expect(job.routing_attributes ?? null).toEqual(routing ? { ...routing, marked_by_id: STAFF.alice, marked_by_role: 'agent' } : null);
   return ticketId;
 }
 

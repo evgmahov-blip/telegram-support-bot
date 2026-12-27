@@ -236,7 +236,7 @@ export function validateTicketContext(value: unknown, capturedAt?: number): Tick
 /**
  * Opt-in server-owned routing context (`support-routing-context-v1`) for the AINOK2 routed worker.
  * Source: only attributes that an authorized staff principal set on THIS ticket's gateway handoff
- * (central RBAC tickets.ai_handoff.write + bot staff registry), plus the requester's current staff role.
+ * (central RBAC tickets.ai_handoff.write + bot staff registry), plus a pinned requester identity and role.
  * Never ticket text, never LLM triage. Every value may be null (= unknown). Pinned into the task at
  * admission, bound into authority_digest (so into the claim snapshot), never mutated afterwards.
  */
@@ -255,7 +255,7 @@ export interface RoutingAttributes {
   risk: Record<typeof ROUTING_RISK_FLAGS[number], boolean | null>;
 }
 /** Pinned form: the staff role of the admitting actor at admission time is recorded server-side. */
-export interface PinnedRoutingAttributes extends RoutingAttributes { marked_by_role: string }
+export interface PinnedRoutingAttributes extends RoutingAttributes { marked_by_id: string; marked_by_role: string }
 const tri = (v: unknown) => v === null || typeof v === 'boolean';
 const count = (v: unknown) => v === null || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 64);
 export function validateRoutingAttributes(value: unknown): RoutingAttributes {
@@ -270,9 +270,10 @@ export function validateRoutingAttributes(value: unknown): RoutingAttributes {
 }
 function validatePinnedRouting(value: unknown): PinnedRoutingAttributes {
   requireEngineer(value !== null && typeof value === 'object' && !Array.isArray(value), 'invalid_routing_context');
-  const { marked_by_role, ...rest } = value as Record<string, unknown>;
+  const { marked_by_id, marked_by_role, ...rest } = value as Record<string, unknown>;
+  requireEngineer(typeof marked_by_id === "string" && /^[0-9]{1,24}$/.test(marked_by_id), "invalid_routing_context");
   requireEngineer(typeof marked_by_role === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(marked_by_role), 'invalid_routing_context');
-  return { ...validateRoutingAttributes(rest), marked_by_role };
+  return { ...validateRoutingAttributes(rest), marked_by_id, marked_by_role };
 }
 /** The staff-set part of pinned attributes (for exact idempotent replay comparison). */
 export function staffRoutingAttributes(value: PinnedRoutingAttributes): RoutingAttributes {
@@ -282,19 +283,19 @@ export function staffRoutingAttributes(value: PinnedRoutingAttributes): RoutingA
 /**
  * The record handed to the routed worker, or null when the task carries no staff routing attributes.
  * Called only after the bridge re-checked tenant, rights, binding, revision, snapshot and lease.
- * `requester_role` is the CURRENT registry role; a staff mark counts as ACL-verified only while the
- * admitting actor still holds the role it had when setting it.
+ * `requester_role` is pinned at admission. A changed identity or current registry role revokes the record.
  */
 export function routingContext(task: EngineerTask, policy: EngineerPolicy): Record<string, unknown> | null {
   if (!task.routing_attributes) return null;
   const a = validatePinnedRouting(task.routing_attributes);
   const role = policy.staff.find(member => member.telegram_id === task.requested_by)?.role ?? null;
-  const { marked_by_role, staff_mark, ...fields } = a;
+  const { marked_by_id, marked_by_role, staff_mark, ...fields } = a;
+  requireEngineer(marked_by_id === task.requested_by && role === marked_by_role, "authority_changed");
   return { schema: ROUTING_CONTEXT_SCHEMA, request_id: task.request_id, revision: task.revision,
     ticket_epoch: task.ticket_epoch, binding_id: task.binding.binding_id, binding_version: task.binding.binding_version,
     ...fields, risk: { ...a.risk },
-    staff_mark: staff_mark === null ? null : { value: staff_mark, acl_verified: role !== null && role === marked_by_role, role: marked_by_role },
-    requester_role: role };
+    staff_mark: staff_mark === null ? null : { value: staff_mark, acl_verified: true, role: marked_by_role },
+    requester_role: marked_by_role };
 }
 /** Staff card "technical details" section: allowed facts, or what the task was based on instead. */
 export function checksSectionText(job: Pick<EngineerTask, 'checks' | 'ticket_context'>): string {
@@ -360,7 +361,7 @@ export function createTask(ticket: TicketAuthority, policy: EngineerPolicy, acto
   // Routing attributes exist only on scoped gateway (v2) tasks; the admitting actor's registry role is recorded.
   requireEngineer(!routing || (pinned && orgRef), 'invalid_routing_context');
   const routingPinned: PinnedRoutingAttributes | undefined = routing ? { ...validateRoutingAttributes(routing),
-    marked_by_role: policy.staff.find(member => member.telegram_id === actor)?.role as string } : undefined;
+    marked_by_id: actor, marked_by_role: policy.staff.find(member => member.telegram_id === actor)?.role as string } : undefined;
   if (routingPinned) validatePinnedRouting(routingPinned);
   const admission = canaryWindow(policy, now);
   requireEngineer(canaryMatches(policy, { scope: policy.scope, ticket_id: ticket.ticketId, request_id: ids.request_id, revision,

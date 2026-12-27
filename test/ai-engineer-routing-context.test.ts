@@ -78,6 +78,16 @@ describe('support-routing-context-v1 via opt-in summarizer-status', () => {
     expect(job).not.toHaveProperty('routing_attributes');
   });
 
+  it('pins the identity and role, and refuses a different live role or requester', () => {
+    setup(ROUTING);
+    expect(job.routing_attributes).toMatchObject({ marked_by_id: '1', marked_by_role: 'admin' });
+    expect(ai.routingContext(job, policy)).not.toHaveProperty('marked_by_id');
+    expect(() => ai.routingContext(job, { ...policy, staff: [{ telegram_id: '1', role: 'supervisor' }] }))
+      .toThrow('authority_changed');
+    expect(() => ai.routingContext({ ...job, requested_by: '2' },
+      { ...policy, staff: [{ telegram_id: '2', role: 'admin' }] })).toThrow('authority_changed');
+  });
+
   it('returns null (unknown) for a task without staff attributes', async () => {
     setup();
     const claim = await claimed();
